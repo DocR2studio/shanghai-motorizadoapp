@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: shanghai-motorizadoapp
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: RIDER_PIN
+        value: "3030"
+      - key: SUPERVISOR_PIN
+        value: "5678"

@@ -1,0 +1,12 @@
+{
+  "name": "shanghai-motorizadoapp",
+  "version": "1.0.0",
+  "description": "Servidor GPS en vivo, panel de motorizado y panel de supervisor para Chifa Shanghai / Shanghai Express",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

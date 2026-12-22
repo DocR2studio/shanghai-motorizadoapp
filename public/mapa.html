@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121110">
+<title>Seguimiento en vivo · Shanghai Express</title>
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="stylesheet" href="assets/leaflet.css">
+<link rel="stylesheet" href="assets/app.css?v=2">
+<script defer src="assets/leaflet.js"></script>
+<script defer src="assets/common.js"></script>
+<script defer src="assets/mapa.js"></script>
+</head>
+<body class="full">
+<header class="top">
+  <img src="assets/logo-delivery.png" alt="Shanghai Express" width="44" height="44">
+  <div class="brand"><strong>Shanghai <span>Express</span></strong><small>Seguimiento en vivo</small></div>
+  <div class="right"><span class="pill" id="conn"><i></i><span id="connText">Conectando</span></span></div>
+</header>
+<div class="mapfull">
+  <div id="map" class="map"></div>
+  <div class="waiting" id="waiting">Esperando la señal GPS del motorizado…</div>
+</div>
+<section class="sheet" id="sheet">
+  <div class="grab"></div>
+  <div class="head">
+    <div class="avatar" id="avatar"></div>
+    <div>
+      <h1 id="riderName">Motorizado</h1>
+      <div class="sub">Pedido <b id="orderId" style="color:var(--gold-l)">SH-01</b><span id="testTag"></span></div>
+    </div>
+    <span class="badge" id="statusBadge">Sin señal</span>
+  </div>
+  <div class="steps" id="steps"><span></span><span></span><span></span><span></span></div>
+  <div class="metrics">
+    <div class="metric"><small>Velocidad</small><b id="mSpeed">—</b></div>
+    <div class="metric"><small>Precisión</small><b id="mAcc">—</b></div>
+    <div class="metric"><small>Última señal</small><b class="sm" id="mAgo">—</b></div>
+  </div>
+  <p class="detail" id="detailRow" hidden><svg class="ic" style="width:16px;height:16px;margin-top:2px" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2Z"/><path d="M9 8h6M9 12h6"/></svg><span id="detailText"></span></p>
+</section>
+</body>
+</html>
