@@ -3,11 +3,13 @@ services:
     name: shanghai-motorizadoapp
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install
     startCommand: node server.js
     healthCheckPath: /health
     envVars:
       - key: RIDER_PIN
-        value: "3030"
+        sync: false
       - key: SUPERVISOR_PIN
-        value: "5678"
+        sync: false
+      - key: NODE_ENV
+        value: production

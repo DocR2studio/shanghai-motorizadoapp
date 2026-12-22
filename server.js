@@ -9,8 +9,12 @@ const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3456;
 const HOST = process.env.HOST || '0.0.0.0';
-const RIDER_PIN = String(process.env.RIDER_PIN || '3030');
-const SUPERVISOR_PIN = String(process.env.SUPERVISOR_PIN || '5678');
+const RIDER_PIN = String(process.env.RIDER_PIN || '').trim();
+const SUPERVISOR_PIN = String(process.env.SUPERVISOR_PIN || '').trim();
+if (!RIDER_PIN || !SUPERVISOR_PIN) {
+  console.error('Faltan las variables de entorno RIDER_PIN y SUPERVISOR_PIN. Defínelas antes de iniciar el servidor.');
+  process.exit(1);
+}
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'sessions.json');
 const ORDERS_FILE = process.env.ORDERS_FILE || path.join(__dirname, 'data', 'orders.json');
