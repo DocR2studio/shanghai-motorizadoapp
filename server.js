@@ -306,40 +306,160 @@ function sseSend(res, event, data) {
   try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) {}
 }
 
-function publicView(s) {
-  if (!s) return { ok: true, found: false, id: null, last: null, trail: [], status: null, stepStatus: null, name: null };
+function formatPublicPoint(p) {
+  if (!p || !Number.isFinite(p.lat) || !Number.isFinite(p.lng)) return null;
+  const acc = p.accuracy !== undefined ? p.accuracy : (p.acc !== undefined ? p.acc : null);
+  const spd = p.speed !== undefined ? p.speed : (p.spd !== undefined ? p.spd : null);
+  return {
+    lat: p.lat,
+    lng: p.lng,
+    acc,
+    spd,
+    accuracy: acc,
+    speed: spd,
+    heading: p.heading !== undefined ? p.heading : null,
+    t: p.t || Date.now(),
+  };
+}
+
+function resolveRiderProfile(o) {
+  if (!o) return null;
+  if (o.assignedRiderId && riderProfiles.has(o.assignedRiderId)) {
+    return riderProfiles.get(o.assignedRiderId);
+  }
+  const rName = o.assignedRiderName || o.riderName || '';
+  if (rName) return findProfileByName(rName);
+  return null;
+}
+
+function publicLiveView(id) {
+  const normId = normalizeId(id);
+  const o = normId ? findOrder(normId) : null;
+  const s = normId ? findSession(normId) : null;
+  const now = Date.now();
+
+  if (o) {
+    const assigned = !!(o.assignedRiderId || o.assignedRiderName || o.riderName);
+    const prof = assigned ? resolveRiderProfile(o) : null;
+    const live = assigned && o.assignedRiderId ? riderLive.get(o.assignedRiderId) : null;
+    const riderName = assigned ? (o.assignedRiderName || o.riderName || (prof && prof.name) || (live && live.name) || null) : null;
+    const riderPlate = assigned ? String((prof && prof.plate) || (live && live.plate) || '') : '';
+    const riderPhone = assigned ? String((prof && prof.phone) || (live && live.phone) || '') : '';
+    const stepStatus = o.status || 'pendiente';
+    const expressStatus = stepStatus === 'pendiente' ? 'pendiente' : (STEP_TO_EXPRESS[stepStatus] || 'recogiendo');
+    const rawLast = assigned ? ((live && live.last) || (s && s.last) || null) : null;
+    const rawTrail = assigned
+      ? ((s && Array.isArray(s.trail) && s.trail.length) ? s.trail : (live && live.last ? [live.last] : []))
+      : [];
+    const timestamps = o.timestamps || {
+      createdAt: o.createdAt || null,
+      acceptedAt: o.claimedAt || null,
+      enRouteAt: null,
+      arrivedAt: null,
+      completedAt: null,
+    };
+    return {
+      ok: true,
+      found: true,
+      id: o.id,
+      orderStatus: stepStatus,
+      stepStatus,
+      status: expressStatus,
+      assigned,
+      riderName,
+      name: riderName,
+      riderPlate,
+      riderPhone,
+      gpsActive: assigned ? isGpsLive(live, now) : false,
+      color: (RIDER_STATES[stepStatus] && RIDER_STATES[stepStatus].color) || (assigned ? '#22c55e' : '#94a3b8'),
+      timestamps,
+      last: formatPublicPoint(rawLast),
+      trail: rawTrail.map(formatPublicPoint).filter(Boolean),
+      orderDetail: itemsSummary(o.items),
+      destination: o.address || '',
+      total: o.total,
+      payment: o.payment || '',
+      updatedAt: Math.max(o.updatedAt || 0, (s && s.updatedAt) || 0, (live && live.updatedAt) || 0),
+      serverTime: now,
+    };
+  }
+
+  if (s) {
+    const stepStatus = s.stepStatus || LEGACY_TO_STEP[s.status] || 'available';
+    const prof = s.name ? findProfileByName(s.name) : null;
+    return {
+      ok: true,
+      found: true,
+      id: s.id,
+      orderStatus: stepStatus,
+      stepStatus,
+      status: s.status,
+      assigned: true,
+      riderName: s.name || null,
+      name: s.name || null,
+      riderPlate: prof ? String(prof.plate || '') : '',
+      riderPhone: prof ? String(prof.phone || '') : '',
+      gpsActive: !!(s.last && (now - (s.updatedAt || 0)) <= GPS_STALE_MS),
+      color: (RIDER_STATES[stepStatus] && RIDER_STATES[stepStatus].color) || '#22c55e',
+      timestamps: null,
+      last: formatPublicPoint(s.last),
+      trail: (s.trail || []).map(formatPublicPoint).filter(Boolean),
+      orderDetail: s.orderDetail || '',
+      destination: s.destination || '',
+      updatedAt: s.updatedAt,
+      serverTime: now,
+    };
+  }
+
   return {
     ok: true,
-    found: true,
-    id: s.id,
-    name: s.name,
-    status: s.status, // Express-compatible: disponible/recogiendo/en_camino/llegando/entregado
-    stepStatus: s.stepStatus || LEGACY_TO_STEP[s.status] || 'available',
-    color: (RIDER_STATES[s.stepStatus] && RIDER_STATES[s.stepStatus].color) || '#22c55e',
-    last: s.last,
-    trail: s.trail,
-    orderDetail: s.orderDetail || '',
-    destination: s.destination || '',
-    updatedAt: s.updatedAt,
-    serverTime: Date.now(),
+    found: false,
+    id: normId || id || null,
+    orderStatus: null,
+    stepStatus: null,
+    status: null,
+    assigned: false,
+    riderName: null,
+    name: null,
+    riderPlate: '',
+    riderPhone: '',
+    gpsActive: false,
+    timestamps: null,
+    last: null,
+    trail: [],
+    serverTime: now,
   };
+}
+
+function publicView(s) {
+  if (!s) return publicLiveView(null);
+  return publicLiveView(s.id);
 }
 
 function orderView(o) {
   const s = findSession(o.id);
+  const assigned = !!(o.assignedRiderId || o.assignedRiderName || o.riderName);
+  const prof = assigned ? resolveRiderProfile(o) : null;
   const live = o.assignedRiderId ? riderLive.get(o.assignedRiderId) : null;
   const now = Date.now();
   const riderGpsOn = isGpsLive(live, now);
+  const riderPlate = assigned ? String((prof && prof.plate) || (live && live.plate) || '') : '';
+  const riderPhone = assigned ? String((prof && prof.phone) || (live && live.phone) || '') : '';
   return {
     ...o,
+    orderStatus: o.status,
+    stepStatus: o.status,
+    assigned,
     riderName: o.assignedRiderName || o.riderName || '',
     assignedRiderName: o.assignedRiderName || o.riderName || '',
     assignedRiderId: o.assignedRiderId || '',
+    riderPlate,
+    riderPhone,
     isTest: isTestOrder(o),
     timestamps: o.timestamps || { createdAt: o.createdAt, acceptedAt: o.claimedAt || null, enRouteAt: null, arrivedAt: null, completedAt: null },
     rider: live
-      ? { id: live.riderId, name: live.name, gpsActive: riderGpsOn, last: live.last, updatedAt: live.updatedAt }
-      : (s ? { name: s.name, status: s.status, last: s.last, updatedAt: s.updatedAt } : null),
+      ? { id: live.riderId, name: live.name, plate: riderPlate, phone: riderPhone, gpsActive: riderGpsOn, last: formatPublicPoint(live.last), updatedAt: live.updatedAt }
+      : (s ? { name: s.name, plate: riderPlate, phone: riderPhone, status: s.status, last: formatPublicPoint(s.last), updatedAt: s.updatedAt } : null),
   };
 }
 
@@ -735,24 +855,21 @@ async function handleApi(req, res, url, pathname) {
   if (pathname === '/api/rider/live' && req.method === 'GET') {
     const id = normalizeId(url.searchParams.get('id') || 'SH-01');
     if (!id) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
-    const s = findSession(id);
-    const view = publicView(s);
-    if (!s) view.id = id;
-    return sendJson(res, 200, view);
+    return sendJson(res, 200, publicLiveView(id));
   }
 
   if (pathname === '/api/rider/stream' && req.method === 'GET') {
     const id = normalizeId(url.searchParams.get('id') || 'SH-01');
     if (!id) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
+    const o = findOrder(id);
     const s = findSession(id);
-    const key = s ? s.id : id;
+    const key = (o && o.id) || (s && s.id) || id;
     res.writeHead(200, {
       ...CORS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
     });
     res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n');
-    const view = publicView(s); if (!s) view.id = id;
-    sseSend(res, 'snapshot', view);
+    sseSend(res, 'snapshot', publicLiveView(key));
     if (!subscribers.has(key)) subscribers.set(key, new Set());
     subscribers.get(key).add(res);
     const hb = setInterval(() => { try { res.write(': ping ' + Date.now() + '\n\n'); } catch (_) {} }, 15000);
@@ -876,6 +993,10 @@ async function handleApi(req, res, url, pathname) {
     scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
+    if (subscribers.has(id)) {
+      const view = publicLiveView(id);
+      for (const clientRes of subscribers.get(id)) sseSend(clientRes, 'update', view);
+    }
     return sendJson(res, 201, { ok: true, id, order: orderView(o) });
   }
 
