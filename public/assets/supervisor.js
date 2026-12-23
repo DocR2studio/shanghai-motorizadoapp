@@ -1,152 +1,375 @@
-/* Panel de supervisor: toda la flota en vivo */
+/* Consola de Supervisor · Chifa Shanghai */
 (() => {
   const $ = (s) => document.querySelector(s);
-  const KEY = 'motorizadoapp:supervisor:pin';
-  let pin = '', map = null, stream = null, fleet = { riders: [], orders: [] }, selected = null, fitted = false, clockSkew = 0;
-  const markers = new Map(), trails = new Map();
+  const KEY = 'motorizadoapp:supervisor:pin:v4';
+
+  let pin = '';
+  let map = null;
+  let stream = null;
+  let fleet = { riders: [], orders: [] };
+  let activeTab = 'orders';
+  let fitted = false;
+  let clockSkew = 0;
+  const markers = new Map();
+  const trails = new Map();
+
+  function supHeaders() {
+    return { 'X-Supervisor-Pin': pin };
+  }
 
   function showLogin(msg) {
-    $('#login').hidden = false; $('#app').hidden = true;
+    $('#login').hidden = false;
+    $('#app').hidden = true;
     const e = $('#loginErr');
-    if (msg) { e.innerHTML = msg; e.classList.add('show'); } else e.classList.remove('show');
+    if (msg) { e.textContent = msg; e.classList.add('show'); }
+    else e.classList.remove('show');
   }
-  function showApp() { $('#login').hidden = true; $('#app').hidden = false; initMap(); connect(); }
 
+  function showApp() {
+    $('#login').hidden = true;
+    $('#app').hidden = false;
+    initMap();
+    applyTabLayout();
+    connect();
+  }
+
+  // ---------- Login / Logout ----------
   $('#loginForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const p = $('#supPin').value.trim();
-    try { await MA.api('/api/supervisor/fleet?pin=' + encodeURIComponent(p)); pin = p; try { sessionStorage.setItem(KEY, p); } catch (_) {} showApp(); }
-    catch (err) { showLogin(err.status === 401 ? '<b>PIN incorrecto.</b> Usa el PIN de supervisor.' : 'No se pudo conectar con el servidor.'); }
+    if (!p) return;
+    try {
+      await MA.api('/api/supervisor/fleet', { headers: { 'X-Supervisor-Pin': p } });
+      pin = p;
+      try { sessionStorage.setItem(KEY, p); } catch (_) {}
+      $('#supPin').value = '';
+      showApp();
+    } catch (err) {
+      showLogin(err.status === 401 ? 'PIN de supervisor incorrecto.' : 'No se pudo conectar con el servidor.');
+    }
   });
-  $('#btnLogout').addEventListener('click', () => { try { sessionStorage.removeItem(KEY); } catch (_) {} if (stream) stream.close(); pin = ''; location.reload(); });
 
+  $('#btnLogout').addEventListener('click', () => {
+    try { sessionStorage.removeItem(KEY); } catch (_) {}
+    if (stream) { stream.close(); stream = null; }
+    pin = '';
+    showLogin('');
+  });
+
+  // ---------- Pestanas ----------
+  function applyTabLayout() {
+    const isDesktop = window.innerWidth >= 900;
+    document.querySelectorAll('.sup-tab').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === activeTab);
+    });
+    if (isDesktop) {
+      $('#paneMap').hidden = false;
+      $('#paneSide').hidden = false;
+      const sideTab = activeTab === 'map' ? 'orders' : activeTab;
+      $('#secOrders').hidden = sideTab !== 'orders';
+      $('#secRiders').hidden = sideTab !== 'riders';
+    } else {
+      $('#paneMap').hidden = activeTab !== 'map';
+      $('#paneSide').hidden = activeTab === 'map';
+      $('#secOrders').hidden = activeTab !== 'orders';
+      $('#secRiders').hidden = activeTab !== 'riders';
+    }
+    if (map && !$('#paneMap').hidden) setTimeout(() => map.invalidateSize(), 120);
+  }
+
+  document.querySelector('.sup-tabs').addEventListener('click', (e) => {
+    const b = e.target.closest('.sup-tab');
+    if (!b) return;
+    activeTab = b.dataset.tab;
+    applyTabLayout();
+  });
+  window.addEventListener('resize', applyTabLayout);
+
+  // ---------- Mapa ----------
   function initMap() {
-    if (map) { setTimeout(() => map.invalidateSize(), 100); return; }
+    if (map) { setTimeout(() => map.invalidateSize(), 120); return; }
     map = MA.makeMap('map', { zoomControl: true });
     MA.storeMarker(map);
+    setTimeout(() => map.invalidateSize(), 250);
   }
+
+  function renderMap() {
+    if (!map) return;
+    const seen = new Set();
+    const pts = [];
+    for (const r of fleet.riders) {
+      if (!r.last) continue;
+      seen.add(r.id);
+      const ll = [r.last.lat, r.last.lng];
+      const color = r.color || '#6b7280';
+      const label = r.name + (r.currentOrder ? ' · ' + r.currentOrder.id : '');
+      const icon = MA.motoIcon(color, label, r.last.heading, r.gpsActive);
+      let m = markers.get(r.id);
+      if (!m) {
+        m = L.marker(ll, { icon, zIndexOffset: 500 }).addTo(map);
+        m.bindTooltip(r.name + ' · ' + r.stateLabel, { direction: 'top', offset: [0, -24] });
+        markers.set(r.id, m);
+      } else {
+        MA.glide(m, ll, 1000);
+        m.setIcon(icon);
+        m.setTooltipContent(r.name + ' · ' + r.stateLabel + (r.currentOrder ? ' (' + r.currentOrder.id + ')' : ''));
+      }
+      let t = trails.get(r.id);
+      const latlngs = (r.trail || []).map((p) => [p.lat, p.lng]);
+      if (!t) {
+        t = L.polyline(latlngs, { color, weight: 3.5, opacity: 0.72 }).addTo(map);
+        trails.set(r.id, t);
+      } else {
+        t.setLatLngs(latlngs);
+        t.setStyle({ color });
+      }
+      pts.push(ll);
+    }
+    for (const [id, m] of markers) {
+      if (!seen.has(id)) {
+        map.removeLayer(m);
+        markers.delete(id);
+        const t = trails.get(id);
+        if (t) { map.removeLayer(t); trails.delete(id); }
+      }
+    }
+    if (!fitted && pts.length) {
+      fitted = true;
+      map.fitBounds(L.latLngBounds([MA.STORE, ...pts]).pad(0.25), { maxZoom: 17 });
+    }
+  }
+
+  // ---------- Conexion SSE + Polling 2s ----------
   function setConn(s) {
     $('#conn').className = 'pill ' + (s === 'live' ? 'on' : s === 'retry' ? 'warn' : '');
     $('#connText').textContent = s === 'live' ? 'En vivo' : s === 'retry' ? 'Reconectando' : 'Conectando';
   }
+
   function connect() {
     if (stream) stream.close();
-    stream = MA.liveStream('/api/supervisor/stream?pin=' + encodeURIComponent(pin), ['fleet'], apply,
-      (s) => { setConn(s); },
-      () => MA.api('/api/supervisor/fleet?pin=' + encodeURIComponent(pin)).catch((err) => { if (err.status === 401) { try { sessionStorage.removeItem(KEY); } catch (_) {} location.reload(); } throw err; }), 2500);
+    stream = MA.liveStream(
+      '/api/supervisor/stream?pin=' + encodeURIComponent(pin),
+      ['fleet'],
+      apply,
+      setConn,
+      () => MA.api('/api/supervisor/fleet', { headers: supHeaders() }).catch((err) => {
+        if (err.status === 401) {
+          try { sessionStorage.removeItem(KEY); } catch (_) {}
+          showLogin('Sesion de supervisor invalida.');
+        }
+        throw err;
+      }),
+      2000
+    );
   }
+
   function apply(d) {
     if (!d || !d.ok) return;
     fleet = { riders: d.riders || [], orders: d.orders || [] };
     if (d.serverTime) clockSkew = d.serverTime - Date.now();
-    renderMap(); renderRiders(); renderOrders();
+    renderHeader();
+    renderMap();
+    renderOrders();
+    renderRiders();
   }
 
-  function renderMap() {
-    const seen = new Set(); const pts = [];
-    for (const r of fleet.riders) {
-      if (!r.last) continue;
-      seen.add(r.id);
-      const info = MA.st(r.status); const ll = [r.last.lat, r.last.lng];
-      const label = (r.name || 'Motorizado') + ' · ' + r.id;
-      const icon = MA.motoIcon(info.color, label, r.last.heading, r.status !== 'entregado');
-      let m = markers.get(r.id);
-      if (!m) { m = L.marker(ll, { icon, zIndexOffset: 500 }).addTo(map); m.on('click', () => select(r.id)); markers.set(r.id, m); }
-      else { MA.glide(m, ll, 1200); m.setIcon(icon); }
-      let t = trails.get(r.id);
-      const latlngs = (r.trail || []).map((p) => [p.lat, p.lng]);
-      if (!t) { t = L.polyline(latlngs, { color: info.color, weight: 3, opacity: .7 }).addTo(map); trails.set(r.id, t); }
-      else { t.setLatLngs(latlngs); t.setStyle({ color: info.color }); }
-      pts.push(ll);
-    }
-    for (const [id, m] of markers) if (!seen.has(id)) { map.removeLayer(m); markers.delete(id); const t = trails.get(id); if (t) { map.removeLayer(t); trails.delete(id); } }
-    if (!fitted && pts.length) { fitted = true; map.fitBounds(L.latLngBounds([MA.STORE, ...pts]).pad(0.25), { maxZoom: 17 }); }
+  function renderHeader() {
+    const online = fleet.riders.filter((r) => r.gpsActive).length;
+    const pending = fleet.orders.filter((o) => o.status === 'pendiente').length;
+    $('#kpiOnline').className = 'pill ' + (online > 0 ? 'on' : '');
+    $('#kpiOnlineTxt').textContent = online + ' GPS';
+    $('#tabOrdersCnt').textContent = fleet.orders.length;
+    $('#tabRidersCnt').textContent = fleet.riders.length;
+    $('#ordersPendingBadge').textContent = pending + (pending === 1 ? ' pendiente' : ' pendientes');
+    $('#ridersSummaryBadge').textContent = online + ' con GPS / ' + fleet.riders.length + ' total';
   }
 
-  function orderOf(id) { return fleet.orders.find((o) => o.id.toLowerCase() === String(id).toLowerCase()); }
-  function detailOf(r) {
-    const o = orderOf(r.id);
-    const parts = [];
-    if (r.orderDetail) parts.push(r.orderDetail);
-    if (o) {
-      const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ');
-      if (items && !r.orderDetail) parts.push(items);
-      if (o.address && !(r.orderDetail || '').includes(o.address)) parts.push(o.address);
-    }
-    if (r.destination) parts.push(r.destination);
-    return parts.join(' · ');
-  }
-  function isTestId(id) { const o = orderOf(id); return /^PRUEBA/i.test(id) || !!(o && o.isTest); }
-
-  function renderRiders() {
-    const list = fleet.riders;
-    $('#ridersCount').textContent = String(list.length);
-    if (!list.length) { $('#ridersList').innerHTML = '<div class="empty">Todavía no hay motorizados activos. Cuando un motorizado active su GPS o tome un pedido, aparecerá aquí.</div>'; return; }
-    $('#ridersList').innerHTML = list.map((r) => {
-      const info = MA.st(r.status); const det = detailOf(r);
-      const v = r.last ? MA.kmh(r.last.speed) : null;
-      const stale = Date.now() + clockSkew - r.updatedAt > 60000;
-      return '<div class="rider' + (selected === r.id ? ' sel' : '') + (stale ? ' stale' : '') + '" data-rid="' + MA.esc(r.id) + '" style="--c:' + info.color + '">' +
-        '<div class="av">' + MA.MOTO_SVG + '</div>' +
-        '<div><div class="nm">' + MA.esc(r.name || 'Motorizado') + '<span class="code">' + MA.esc(r.id) + '</span>' + (isTestId(r.id) ? '<span class="tag-test">Prueba</span>' : '') + '</div>' +
-        '<div class="det' + (det ? '' : ' empty') + '">' + MA.esc(det || 'Sin detalle del pedido') + '</div>' +
-        '<div class="meta"><span>' + (v === null ? '— km/h' : Math.round(v) + ' km/h') + '</span><span>' + (r.last && r.last.accuracy !== null ? '±' + r.last.accuracy + ' m' : 'sin GPS') + '</span><span>' + (r.last ? MA.ago(r.last.t, Date.now() + clockSkew) : 'sin señal') + (r.last && r.last.sim ? ' · simulación' : '') + '</span></div></div>' +
-        '<div class="st">' + info.label + '</div>' +
-        '<div class="acts"><a href="/mapa?id=' + encodeURIComponent(r.id) + '" target="_blank" rel="noopener">Abrir seguimiento</a><button type="button" data-copy="' + MA.esc(r.id) + '">Copiar enlace</button></div>' +
-        '</div>';
-    }).join('');
-  }
+  // ---------- Render Pedidos ----------
   function renderOrders() {
-    const list = fleet.orders.filter((o) => o.status !== 'cancelado');
-    $('#ordersCount').textContent = String(list.length);
-    if (!list.length) { $('#ordersList').innerHTML = '<div class="empty">No hay pedidos. Crea uno de prueba arriba o espera un pedido de Shanghai Express.</div>'; return; }
-    $('#ordersList').innerHTML = list.map((o) => {
+    const el = $('#ordersList');
+    if (!fleet.orders.length) {
+      el.innerHTML = '<div class="empty">No hay pedidos todavia. Los pedidos de Shanghai Express o de prueba apareceran aqui en vivo.</div>';
+      return;
+    }
+    const now = Date.now() + clockSkew;
+    el.innerHTML = fleet.orders.map((o) => {
       const info = MA.st(o.status);
-      const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ');
-      const hasRider = fleet.riders.some((r) => r.id.toLowerCase() === o.id.toLowerCase());
-      return '<div class="rider' + (selected === o.id ? ' sel' : '') + '" data-oid="' + MA.esc(o.id) + '" style="--c:' + info.color + '">' +
-        '<div class="av" style="border-radius:12px"><svg viewBox="0 0 24 24" style="width:20px;height:20px;fill:none;stroke:' + info.color + ';stroke-width:1.8"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2Z"/><path d="M9 8h6M9 12h6"/></svg></div>' +
-        '<div><div class="nm"><span class="code">' + MA.esc(o.id) + '</span>' + (o.isTest ? '<span class="tag-test">Prueba</span>' : '') + (o.customerName ? '<span style="font-weight:600">' + MA.esc(o.customerName) + '</span>' : '') + '</div>' +
-        '<div class="det' + (items ? '' : ' empty') + '">' + MA.esc(items || 'Sin detalle') + '</div>' +
-        '<div class="meta">' + (o.address ? '<span>' + MA.esc(o.address) + '</span>' : '') + (o.total !== null && o.total !== undefined ? '<span>S/ ' + Number(o.total).toFixed(2) + '</span>' : '') + '<span>' + (o.riderName ? 'Lleva: ' + MA.esc(o.riderName) : 'Sin motorizado') + '</span><span>' + MA.ago(o.createdAt, Date.now() + clockSkew) + '</span></div></div>' +
-        '<div class="st">' + info.label + '</div>' +
-        '<div class="acts">' + (hasRider ? '<a href="/mapa?id=' + encodeURIComponent(o.id) + '" target="_blank" rel="noopener">Abrir seguimiento</a>' : '') + '<button type="button" data-copy="' + MA.esc(o.id) + '">Copiar enlace</button></div>' +
-        '</div>';
+      const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ') || 'Sin detalle';
+      const assigned = o.assignedRiderName || o.riderName || '';
+      const riderObj = fleet.riders.find((r) => (o.assignedRiderId && r.id === o.assignedRiderId) || (assigned && r.name.toLowerCase() === assigned.toLowerCase()));
+      const riderColor = riderObj ? riderObj.color : info.color;
+
+      return '<article class="order-card" style="--c:' + info.color + '">' +
+        '<div class="oc-top">' +
+          '<span class="oc-code">' + MA.esc(o.id) + '</span>' +
+          (o.isTest ? '<span class="tag-test">Prueba</span>' : '') +
+          '<span class="oc-badge" style="--c:' + info.color + '"><i></i>' + MA.esc(info.label) + '</span>' +
+          '<span class="oc-time">' + MA.ago(o.createdAt, now) + '</span>' +
+        '</div>' +
+        '<div class="oc-items">' + MA.esc(items) + '</div>' +
+        '<div class="oc-meta">' +
+          (o.address ? '<span class="addr">' + MA.esc(o.address) + '</span>' : '') +
+          '<span>' + MA.esc([o.customerName || 'Cliente', o.phone || '', o.total != null ? MA.money(o.total) : '', o.payment || ''].filter(Boolean).join(' · ')) + '</span>' +
+        '</div>' +
+        (assigned
+          ? '<div class="oc-rider" style="--rc:' + riderColor + '"><i></i>Motorizado: ' + MA.esc(assigned) + (o.timestamps && o.timestamps.acceptedAt ? ' · ' + MA.fmtTime(o.timestamps.acceptedAt) : '') + '</div>'
+          : '<div class="oc-rider" style="--rc:#6b7280"><i></i>Sin motorizado asignado</div>') +
+        MA.renderTimeline(o.timestamps, o.status) +
+        '<div class="oc-actions">' +
+          '<a class="btn sm gold" href="/mapa?id=' + encodeURIComponent(o.id) + '" target="_blank" rel="noopener">Abrir mapa</a>' +
+        '</div>' +
+      '</article>';
     }).join('');
   }
-  function select(id) {
-    selected = selected === id ? null : id;
-    renderRiders(); renderOrders();
-    const r = fleet.riders.find((x) => x.id === id);
-    if (selected && r && r.last) map.setView([r.last.lat, r.last.lng], Math.max(map.getZoom(), 16), { animate: true });
+
+  // ---------- Render Motorizados ----------
+  function renderRiders() {
+    const el = $('#ridersList');
+    if (!fleet.riders.length) {
+      el.innerHTML = '<div class="empty">Aun no hay motorizados creados. Crea el primer perfil arriba con su Nombre y PIN.</div>';
+      return;
+    }
+    const now = Date.now() + clockSkew;
+    el.innerHTML = fleet.riders.map((r) => {
+      const color = r.color || '#6b7280';
+      const gpsInfo = r.gpsActive && r.last
+        ? 'GPS activo' + (r.last.accuracy != null ? ' · ±' + r.last.accuracy + ' m' : '') + (r.lastGpsAt ? ' · ' + MA.ago(r.lastGpsAt, now) : '')
+        : 'GPS apagado / sin senal';
+      const extra = [r.plate, r.phone].filter(Boolean).join(' · ');
+      const curOrderHtml = r.currentOrder
+        ? '<div class="rc-order">Pedido en curso: <strong>' + MA.esc(r.currentOrder.id) + '</strong> · ' + MA.esc(MA.st(r.currentOrder.status).label) + (r.currentOrder.address ? ' · ' + MA.esc(r.currentOrder.address) : '') + '</div>'
+        : '';
+
+      return '<article class="rider-card" style="--c:' + color + '">' +
+        '<div class="rc-head">' +
+          '<div class="rc-av">' + MA.MOTO_SVG + '</div>' +
+          '<div class="rc-info">' +
+            '<div class="rc-name">' +
+              MA.esc(r.name) +
+              '<span class="oc-badge" style="--c:' + color + '"><i></i>' + MA.esc(r.stateLabel || 'Sin GPS') + '</span>' +
+            '</div>' +
+            '<div class="rc-sub">' + MA.esc(gpsInfo) + (extra ? ' · ' + MA.esc(extra) : '') + '</div>' +
+          '</div>' +
+        '</div>' +
+        curOrderHtml +
+        '<div class="rc-acts">' +
+          (r.pin ? '<span class="rc-pin">PIN: ' + MA.esc(r.pin) + '</span>' : '') +
+          (r.pin ? '<button class="btn sm ghost" type="button" data-copy-pin="' + MA.esc(r.pin) + '">Copiar PIN</button>' : '') +
+          (r.last ? '<button class="btn sm gold" type="button" data-focus="' + MA.esc(r.id) + '">Ver en mapa</button>' : '') +
+          (r.isProfile ? '<button class="btn sm danger" type="button" data-del-rider="' + MA.esc(r.id) + '" data-rider-name="' + MA.esc(r.name) + '">Eliminar</button>' : '') +
+        '</div>' +
+      '</article>';
+    }).join('');
   }
-  document.addEventListener('click', async (e) => {
-    const c = e.target.closest('[data-copy]');
-    if (c) { e.stopPropagation(); const ok = await MA.copyText(location.origin + '/mapa?id=' + encodeURIComponent(c.dataset.copy)); MA.toast(ok ? 'Enlace copiado' : 'No se pudo copiar'); return; }
-    if (e.target.closest('a')) return;
-    const row = e.target.closest('.rider[data-rid], .rider[data-oid]');
-    if (row) select(row.dataset.rid || row.dataset.oid);
-  });
 
-  $('#testForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const items = $('#tItems').value.split(',').map((s) => s.trim()).filter(Boolean).map((s) => { const m = s.match(/^(\d+)\s+(.+)$/); return m ? { name: m[2], qty: Number(m[1]) } : { name: s, qty: 1 }; });
+  // ---------- Acciones: Crear/Eliminar Motorizado ----------
+  $('#riderForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const errBox = $('#riderFormErr');
+    errBox.classList.remove('show');
+    const name = $('#rName').value.trim();
+    const riderPin = $('#rPin').value.trim();
+    const phone = $('#rPhone').value.trim();
+    const plate = $('#rPlate').value.trim();
+    const btn = $('#btnCreateRider');
+    btn.disabled = true;
     try {
-      const r = await MA.postJson('/api/orders', { items, customerName: $('#tCustomer').value.trim(), address: $('#tAddress').value.trim(), isTest: true, pin, source: 'supervisor' });
-      MA.toast('Pedido de prueba ' + r.id + ' creado');
-    } catch (err) { MA.toast(err.status === 401 ? 'PIN incorrecto' : 'No se pudo crear el pedido'); }
+      await MA.postJson('/api/supervisor/riders', { name, pin: riderPin, phone, plate }, supHeaders());
+      $('#rName').value = '';
+      $('#rPin').value = '';
+      $('#rPhone').value = '';
+      $('#rPlate').value = '';
+      MA.toast('Motorizado ' + name + ' creado');
+      if (stream) stream.refresh();
+    } catch (err) {
+      errBox.textContent = err.message || 'No se pudo crear el motorizado';
+      errBox.classList.add('show');
+    } finally {
+      btn.disabled = false;
+    }
   });
+
+  $('#ridersList').addEventListener('click', async (e) => {
+    const cp = e.target.closest('button[data-copy-pin]');
+    if (cp) {
+      const ok = await MA.copyText(cp.dataset.copyPin);
+      MA.toast(ok ? 'PIN copiado' : 'No se pudo copiar');
+      return;
+    }
+    const foc = e.target.closest('button[data-focus]');
+    if (foc) {
+      const r = fleet.riders.find((x) => x.id === foc.dataset.focus);
+      if (r && r.last && map) {
+        if (window.innerWidth < 900) { activeTab = 'map'; applyTabLayout(); }
+        setTimeout(() => map.setView([r.last.lat, r.last.lng], 17), 160);
+      }
+      return;
+    }
+    const del = e.target.closest('button[data-del-rider]');
+    if (del) {
+      const id = del.dataset.delRider;
+      const nm = del.dataset.riderName || 'este motorizado';
+      if (!confirm('Eliminar el perfil de ' + nm + '?')) return;
+      del.disabled = true;
+      try {
+        await MA.api('/api/supervisor/riders/' + encodeURIComponent(id), { method: 'DELETE', headers: supHeaders() });
+        MA.toast('Perfil eliminado');
+        if (stream) stream.refresh();
+      } catch (err) {
+        MA.toast(err.message || 'No se pudo eliminar');
+        del.disabled = false;
+      }
+    }
+  });
+
+  // ---------- Acciones: Pedido de prueba y Limpiar pruebas ----------
+  $('#testForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    try {
+      const d = await MA.postJson('/api/orders', {
+        isTest: true,
+        source: 'prueba',
+        customerName: $('#tCustomer').value.trim() || 'Cliente de prueba',
+        phone: $('#tPhone').value.trim(),
+        address: $('#tAddress').value.trim() || 'Av. Arenas 420, Abancay',
+        items: $('#tItems').value.trim() || '1 Chaufa con pollo',
+        total: 32,
+        payment: 'Yape',
+      }, supHeaders());
+      MA.toast('Pedido de prueba ' + d.id + ' creado');
+      if (stream) stream.refresh();
+    } catch (err) {
+      MA.toast(err.message || 'No se pudo crear el pedido de prueba');
+    }
+  });
+
   $('#btnClean').addEventListener('click', async () => {
-    if (!confirm('Se borrarán solo los pedidos marcados como PRUEBA. ¿Continuar?')) return;
-    try { const r = await MA.api('/api/orders/tests?pin=' + encodeURIComponent(pin), { method: 'DELETE' }); MA.toast(r.removed.length ? 'Pruebas eliminadas: ' + r.removed.join(', ') : 'No había pedidos de prueba'); }
-    catch (err) { MA.toast(err.status === 401 ? 'PIN incorrecto' : 'No se pudo limpiar'); }
+    try {
+      const d = await MA.api('/api/orders/tests', { method: 'DELETE', headers: supHeaders() });
+      const n = (d.removed || []).length;
+      MA.toast(n ? 'Se eliminaron ' + n + ' pedido(s) de prueba' : 'No habia pedidos de prueba para limpiar');
+      if (stream) stream.refresh();
+    } catch (err) {
+      MA.toast(err.message || 'No se pudieron limpiar las pruebas');
+    }
   });
 
-  setInterval(() => { if (!$('#app').hidden) renderRiders(); }, 5000);
+  // ---------- Arranque ----------
+  async function boot() {
+    let saved = '';
+    try { saved = sessionStorage.getItem(KEY) || ''; } catch (_) {}
+    if (saved) {
+      try {
+        await MA.api('/api/supervisor/fleet', { headers: { 'X-Supervisor-Pin': saved } });
+        pin = saved;
+        showApp();
+        return;
+      } catch (_) {
+        try { sessionStorage.removeItem(KEY); } catch (_) {}
+      }
+    }
+    showLogin('');
+  }
 
-  (async () => {
-    let saved = ''; try { saved = sessionStorage.getItem(KEY) || ''; } catch (_) {}
-    if (saved) { try { await MA.api('/api/supervisor/fleet?pin=' + encodeURIComponent(saved)); pin = saved; showApp(); return; } catch (_) {} }
-    showLogin();
-  })();
+  if (window.L) boot(); else window.addEventListener('load', boot);
 })();

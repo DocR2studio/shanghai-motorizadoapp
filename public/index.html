@@ -1,77 +1,137 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="es">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#121110">
-<meta name="mobile-web-app-capable" content="yes">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#11100f">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="description" content="Panel del motorizado de Shanghai Express: GPS en vivo en Abancay.">
-<title>Motorizado · Shanghai Express</title>
-<link rel="icon" type="image/png" href="assets/favicon.png">
-<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
-<link rel="stylesheet" href="assets/leaflet.css">
-<link rel="stylesheet" href="assets/app.css?v=2">
-<script defer src="assets/leaflet.js"></script>
-<script defer src="assets/common.js"></script>
-<script defer src="assets/rider.js"></script>
+<title>Motorizado · Chifa Shanghai</title>
+<link rel="icon" type="image/png" href="/assets/favicon.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/leaflet.css">
+<link rel="stylesheet" href="/assets/app.css?v=4">
+<script src="/assets/leaflet.js" defer></script>
+<script src="/assets/common.js?v=4" defer></script>
+<script src="/assets/rider.js?v=4" defer></script>
 </head>
 <body>
-<header class="top">
-  <img src="assets/logo-delivery.png" alt="Shanghai Express" width="44" height="44">
-  <div class="brand"><strong>Shanghai <span>Express</span></strong><small>Panel del motorizado</small></div>
-  <div class="right"><span class="pill" id="srvPill"><i></i><span id="srvText">Servidor</span></span></div>
-</header>
-<main class="wrap">
-  <section class="card" id="ordersCard">
-    <h2><svg class="ic" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2Z"/><path d="M9 8h6M9 12h6"/></svg>Pedidos entrantes <span id="ordersCount" class="pill" style="margin-left:auto;padding:2px 8px">0</span></h2>
-    <div id="ordersList"><p class="foot" style="text-align:left;margin:0">Cargando pedidos…</p></div>
-  </section>
 
-  <section class="card">
-    <h2><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>Datos del reparto</h2>
-    <div class="grid2">
-      <label class="f">Nombre del repartidor<input id="riderName" value="Motorizado 1" maxlength="40" autocomplete="off"></label>
-      <label class="f">PIN<input id="pin" placeholder="PIN" type="password" inputmode="numeric" maxlength="12" autocomplete="off"></label>
-      <label class="f full">Código de seguimiento / pedido
-        <span class="inline"><input id="code" class="code" value="SH-01" maxlength="40" autocomplete="off" spellcheck="false"><button class="btn icon gold" id="btnRandom" type="button" aria-label="Generar código privado aleatorio" title="Generar código privado"><svg class="ic" viewBox="0 0 24 24"><path d="M16 3h5v5M21 3l-7 7M8 21H3v-5M3 21l7-7M16 21h5v-5M21 21l-6-6M8 3H3v5M3 3l6 6"/></svg></button></span>
+<!-- PANTALLA DE INICIO DE SESION -->
+<div id="loginView" class="login-wrap">
+  <div class="login-box">
+    <div class="head">
+      <img src="/assets/logo-delivery.png" alt="Chifa Shanghai">
+      <div>
+        <h1>Chifa <span>Shanghai</span></h1>
+        <p>Consola de Motorizado · Inicia sesion para repartir</p>
+      </div>
+    </div>
+    <div id="loginErr" class="alert" role="alert"></div>
+    <form id="loginForm" autocomplete="off">
+      <label class="f">Nombre del motorizado
+        <input id="loginName" list="riderNamesList" placeholder="Ej. Carlos" maxlength="40" required autocomplete="username">
+        <datalist id="riderNamesList"></datalist>
       </label>
-      <label class="f full">Detalle del pedido / destino (opcional)<input id="detail" maxlength="120" placeholder="Ej. 2 Chaufas, Av. Arenas 420" autocomplete="off"></label>
-    </div>
-  </section>
-
-  <section class="card">
-    <button class="main-btn" id="btnGps" type="button"><svg class="ic" viewBox="0 0 24 24"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21Z"/><circle cx="12" cy="9.5" r="2.5"/></svg><span>Activar GPS en vivo</span></button>
-    <div class="alert" id="gpsAlert"></div>
-    <div class="metrics">
-      <div class="metric"><small>Estado GPS</small><b class="sm" id="mGps">Apagado</b></div>
-      <div class="metric"><small>Precisión</small><b id="mAcc">—</b></div>
-      <div class="metric"><small>Latitud / Longitud</small><b class="sm" id="mPos">—</b></div>
-      <div class="metric"><small>Velocidad</small><b id="mSpeed">—</b></div>
-      <div class="metric" style="grid-column:1/-1"><small>Última señal enviada</small><b class="sm" id="mSent">Todavía no se envió ninguna</b></div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2><svg class="ic" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Estado del pedido</h2>
-    <div class="status-grid" id="statusGrid"></div>
-  </section>
-
-  <div class="mapbox">
-    <div id="map" class="map"></div>
+      <div id="nameChips" class="name-chips" hidden></div>
+      <label class="f">PIN de acceso
+        <input id="loginPin" type="password" inputmode="numeric" placeholder="Tu PIN asignado" maxlength="20" required autocomplete="current-password">
+      </label>
+      <button class="btn primary lg" type="submit" id="btnLoginSubmit">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg>
+        Iniciar sesion
+      </button>
+    </form>
   </div>
+</div>
 
-  <section class="card">
-    <div class="row-btns">
-      <button class="btn gold" id="btnCopy" type="button"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Copiar enlace del mapa en vivo</button>
+<!-- PANEL PRINCIPAL DEL MOTORIZADO -->
+<div id="appView" hidden>
+  <header class="top">
+    <img src="/assets/logo-delivery.png" alt="Chifa Shanghai">
+    <div class="brand">
+      <strong id="riderNameTop">Motorizado</strong>
+      <small>Chifa Shanghai · Reparto</small>
     </div>
-    <p class="linkline"><svg class="ic" style="width:15px;height:15px" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><a id="mapLink" href="#" target="_blank" rel="noopener"></a></p>
-    <div class="row-btns" style="margin-top:10px">
-      <button class="btn ghost" id="btnSim" type="button" style="color:var(--muted);font-weight:500"><svg class="ic" viewBox="0 0 24 24"><path d="M8 5v14l11-7Z"/></svg>Probar movimiento (simulación) <span class="tag-test">Prueba</span></button>
+    <div class="right">
+      <span class="pill state-pill" id="riderStatePill" style="--c:#6b7280"><i></i><span id="riderStateText">Sin GPS</span></span>
+      <span class="pill" id="connPill"><i></i><span id="connText">Conectando</span></span>
+      <button class="btn sm ghost" id="btnNotif" type="button" hidden title="Activar notificaciones">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      </button>
+      <button class="btn sm ghost" id="btnLogout" type="button">Salir</button>
     </div>
-    <p class="sim-note" id="simNote"><span class="tag-test">Prueba</span> Movimiento simulado: no es tu GPS real.</p>
-  </section>
-  <p class="foot">Shanghai Express · Abancay · Mantén esta pantalla abierta durante el reparto.</p>
-</main>
+  </header>
+
+  <main class="wrap">
+    <!-- BLOQUE OBLIGATORIO DE GPS -->
+    <section id="gpsGate" class="gps-gate">
+      <div class="gps-gate-head">
+        <div class="gps-gate-ic">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/></svg>
+        </div>
+        <div>
+          <h3>GPS obligatorio para trabajar</h3>
+          <p id="gpsGateMsg">Activa tu GPS en vivo para aceptar pedidos y reportar tu ruta al supervisor.</p>
+        </div>
+      </div>
+      <div id="gpsErr" class="alert" role="alert"></div>
+      <button class="btn primary lg" id="btnStartGps" type="button">
+        <svg class="ic" viewBox="0 0 24 24"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>
+        Activar GPS para trabajar
+      </button>
+    </section>
+
+    <!-- BARRA DE GPS ACTIVO (COLOR DINAMICO) -->
+    <section id="gpsBar" class="gps-bar" style="--c:#22c55e" hidden>
+      <span class="gdot"></span>
+      <div class="ginfo">
+        <strong id="gpsBarTitle">GPS activo · Disponible</strong>
+        <small id="gpsBarMeta">Esperando senal...</small>
+      </div>
+      <button class="btn sm ghost" id="btnStopGps" type="button">Apagar GPS</button>
+    </section>
+
+    <!-- BANNER PUSH DE NUEVO PEDIDO ENTRANTE -->
+    <section id="pushBanner" class="push-banner" role="alert">
+      <div class="push-top">
+        <span class="push-tag">
+          <svg class="ic" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          Nuevo pedido entrante
+        </span>
+        <button class="btn sm ghost" id="btnDismissPush" type="button" style="color:#fff;border-color:rgba(255,255,255,.35)">Cerrar</button>
+      </div>
+      <div class="push-body" id="pushTitle"></div>
+      <div class="push-sub" id="pushSub"></div>
+    </section>
+
+    <!-- PEDIDO ACTIVO DEL MOTORIZADO (4 PASOS) -->
+    <section id="activeOrderBox" hidden></section>
+
+    <!-- PEDIDOS ENTRANTES EN GRANDE -->
+    <section id="incomingSection">
+      <div class="sec-head">
+        <h2>
+          <svg class="ic" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          Pedidos entrantes
+        </h2>
+        <span class="pill" id="incomingCount">0 pendientes</span>
+      </div>
+      <div id="incomingOrders"></div>
+    </section>
+
+    <!-- MAPA EN VIVO ABAJO -->
+    <section class="card map-card" style="margin-top:14px">
+      <div class="map-head">
+        <h2>
+          <svg class="ic" viewBox="0 0 24 24"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
+          Mapa en vivo
+        </h2>
+        <button class="btn sm ghost" id="btnCenterMap" type="button">Centrar</button>
+      </div>
+      <div id="map" class="map"></div>
+    </section>
+  </main>
+</div>
+
 </body>
 </html>

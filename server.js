@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// motorizadoapp — servidor de seguimiento GPS en vivo para motorizados de Chifa Shanghai.
-// Node.js puro, sin dependencias. Uso: node server.js  (PORT=3456 por defecto)
+// motorizadoapp — servidor de seguimiento GPS y despacho en vivo para Chifa Shanghai.
+// Node.js puro, sin dependencias externas. Uso: node server.js (PORT=3456 por defecto)
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -12,26 +12,64 @@ const HOST = process.env.HOST || '0.0.0.0';
 const RIDER_PIN = String(process.env.RIDER_PIN || '').trim();
 const SUPERVISOR_PIN = String(process.env.SUPERVISOR_PIN || '').trim();
 if (!RIDER_PIN || !SUPERVISOR_PIN) {
-  console.error('Faltan las variables de entorno RIDER_PIN y SUPERVISOR_PIN. Defínelas antes de iniciar el servidor.');
+  console.error('Faltan las variables de entorno RIDER_PIN y SUPERVISOR_PIN. Definelas antes de iniciar el servidor.');
   process.exit(1);
 }
+
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'sessions.json');
 const ORDERS_FILE = process.env.ORDERS_FILE || path.join(__dirname, 'data', 'orders.json');
-const ORDER_STATUSES = ['pendiente', 'tomado', 'recogiendo', 'en_camino', 'llegando', 'entregado', 'cancelado'];
+const RIDERS_FILE = process.env.RIDERS_FILE || path.join(__dirname, 'data', 'riders.json');
+
 const TRAIL_MAX = 80;
 const MAX_SESSIONS = 500;
 const STALE_MS = 24 * 60 * 60 * 1000;
-const STATUSES = ['disponible', 'recogiendo', 'en_camino', 'llegando', 'entregado'];
+const GPS_FRESH_MS = 90 * 1000; // 90s sin latido => GPS se considera inactivo
 const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 
-const sessions = new Map(); // id -> { id, name, status, last, trail, createdAt, updatedAt }
-const subscribers = new Map(); // id -> Set<res>
-const supervisors = new Set(); // res de paneles de supervisor
-const orderSubs = new Set(); // res suscritos a la cola de pedidos
+// Estados canonicos de 4 pasos + colores dinamicos de motorizado
+const STEP_ORDER = ['accepted', 'en_route', 'arrived', 'completed'];
+const ORDER_STATUSES = ['pendiente', 'accepted', 'en_route', 'arrived', 'completed', 'cancelado'];
+const STEP_TO_EXPRESS = {
+  pendiente: 'disponible',
+  accepted: 'recogiendo',
+  en_route: 'en_camino',
+  arrived: 'llegando',
+  completed: 'entregado',
+  available: 'disponible',
+  offline: 'disponible',
+};
+const LEGACY_TO_STEP = {
+  tomado: 'accepted',
+  recogiendo: 'accepted',
+  picking_up: 'accepted',
+  accepted: 'accepted',
+  en_camino: 'en_route',
+  en_route: 'en_route',
+  llegando: 'arrived',
+  arrived: 'arrived',
+  entregado: 'completed',
+  completed: 'completed',
+};
+const RIDER_STATES = {
+  offline: { label: 'Sin GPS', color: '#6b7280' },
+  available: { label: 'Disponible', color: '#22c55e' },
+  accepted: { label: 'Aceptado', color: '#f59e0b' },
+  en_route: { label: 'En camino', color: '#3b82f6' },
+  arrived: { label: 'En el destino', color: '#a855f7' },
+};
+
+const sessions = new Map(); // orderId -> { id, name, status (express), stepStatus, last, trail, orderDetail, destination, createdAt, updatedAt }
+const riderProfiles = new Map(); // profileId -> { id, name, pin, phone, plate, active, createdAt }
+const riderTokens = new Map(); // token -> { token, riderId, name, plate, phone, isProfile, createdAt, lastSeenAt }
+const riderLive = new Map(); // riderId -> { riderId, name, plate, phone, isProfile, gpsActive, last, trail, currentOrderId, updatedAt, lastGpsAt }
+
+const subscribers = new Map(); // orderId -> Set<res>
+const supervisors = new Set(); // Set<res>
+const orderSubs = new Set(); // Set<res>
 const orders = new Map(); // orderId -> pedido
-let orderSeq = 100; // SH-101, SH-102...
-let testSeq = 0; // PRUEBA-01...
+let orderSeq = 100;
+let testSeq = 0;
 
 // ---------- persistencia ----------
 let saveTimer = null;
@@ -51,17 +89,32 @@ function scheduleSave() {
       fs.writeFileSync(DATA_FILE + '.tmp', JSON.stringify([...sessions.values()]));
       fs.renameSync(DATA_FILE + '.tmp', DATA_FILE);
     } catch (_) {}
-  }, 1500);
+  }, 1000);
 }
+
+let saveOrdersTimer = null;
 function loadOrders() {
   try {
     const raw = JSON.parse(fs.readFileSync(ORDERS_FILE, 'utf8'));
-    for (const o of raw.orders || []) if (o && o.id) orders.set(o.id, o);
+    for (const o of raw.orders || []) {
+      if (!o || !o.id) continue;
+      if (LEGACY_TO_STEP[o.status]) o.status = LEGACY_TO_STEP[o.status];
+      if (!o.timestamps) {
+        o.timestamps = {
+          createdAt: o.createdAt || Date.now(),
+          acceptedAt: o.claimedAt || null,
+          enRouteAt: null,
+          arrivedAt: null,
+          completedAt: null,
+        };
+      }
+      if (!o.assignedRiderName && o.riderName) o.assignedRiderName = o.riderName;
+      orders.set(o.id, o);
+    }
     orderSeq = Math.max(orderSeq, Number(raw.orderSeq) || 100);
     testSeq = Math.max(testSeq, Number(raw.testSeq) || 0);
   } catch (_) {}
 }
-let saveOrdersTimer = null;
 function scheduleSaveOrders() {
   if (saveOrdersTimer) return;
   saveOrdersTimer = setTimeout(() => {
@@ -71,8 +124,30 @@ function scheduleSaveOrders() {
       fs.writeFileSync(ORDERS_FILE + '.tmp', JSON.stringify({ orderSeq, testSeq, orders: [...orders.values()] }));
       fs.renameSync(ORDERS_FILE + '.tmp', ORDERS_FILE);
     } catch (_) {}
-  }, 800);
+  }, 600);
 }
+
+let saveRidersTimer = null;
+function loadRiders() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(RIDERS_FILE, 'utf8'));
+    for (const r of raw.riders || []) {
+      if (r && r.id && r.name && r.pin) riderProfiles.set(r.id, r);
+    }
+  } catch (_) {}
+}
+function scheduleSaveRiders() {
+  if (saveRidersTimer) return;
+  saveRidersTimer = setTimeout(() => {
+    saveRidersTimer = null;
+    try {
+      fs.mkdirSync(path.dirname(RIDERS_FILE), { recursive: true });
+      fs.writeFileSync(RIDERS_FILE + '.tmp', JSON.stringify({ riders: [...riderProfiles.values()] }));
+      fs.renameSync(RIDERS_FILE + '.tmp', RIDERS_FILE);
+    } catch (_) {}
+  }, 400);
+}
+
 function prune() {
   const now = Date.now();
   for (const [id, s] of sessions) if (now - s.updatedAt > STALE_MS) sessions.delete(id);
@@ -86,7 +161,7 @@ function prune() {
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Supervisor-Pin, X-Rider-Token, X-Rider-Pin',
   'Access-Control-Max-Age': '86400',
 };
 function sendJson(res, code, obj) {
@@ -97,7 +172,7 @@ function sendJson(res, code, obj) {
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 16 * 1024) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > 32 * 1024) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch (e) { reject(new Error('bad_json')); } });
     req.on('error', reject);
   });
@@ -107,54 +182,278 @@ function safeEq(a, b) {
   const hb = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(ha, hb);
 }
-function pinOk(pin) { return pin !== undefined && pin !== null && safeEq(pin, RIDER_PIN); }
-function supPinOk(pin) { return pin !== undefined && pin !== null && pin !== '' && safeEq(pin, SUPERVISOR_PIN); }
-function cleanDetail(v, fallback) { if (v === undefined) return fallback || ''; if (typeof v !== 'string') return fallback || ''; return v.replace(/[<>]/g, '').trim().slice(0, 120); }
+function masterRiderPinOk(pin) { return pin !== undefined && pin !== null && String(pin).trim() !== '' && safeEq(String(pin).trim(), RIDER_PIN); }
+function supPinOk(pin) { return pin !== undefined && pin !== null && String(pin).trim() !== '' && safeEq(String(pin).trim(), SUPERVISOR_PIN); }
+function getSupPin(req, url, body) {
+  if (body && body.pin !== undefined && body.pin !== null && String(body.pin).trim()) return String(body.pin).trim();
+  const h = req.headers['x-supervisor-pin'];
+  if (h) return String(h).trim();
+  const q = url.searchParams.get('pin');
+  if (q) return String(q).trim();
+  return '';
+}
 function num(v) { if (v === null || v === undefined || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
-function cleanName(v, fallback) { if (typeof v !== 'string') return fallback; const s = v.replace(/[<>]/g, '').trim().slice(0, 40); return s || fallback; }
+function cleanText(v, max) { if (typeof v !== 'string' && typeof v !== 'number') return ''; return String(v).replace(/[<>]/g, '').trim().slice(0, max); }
+function cleanName(v, fallback) { const s = cleanText(v, 40); return s || (fallback || ''); }
+function cleanDetail(v, fallback) { if (v === undefined) return fallback || ''; return cleanText(v, 160) || (fallback || ''); }
 function normalizeId(v) { if (typeof v !== 'string') return null; const s = v.trim(); return ID_RE.test(s) ? s : null; }
-function findSession(id) { for (const [k, s] of sessions) if (k.toLowerCase() === id.toLowerCase()) return s; return null; }
+function slugify(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'rider'; }
 
-function publicView(s) {
-  if (!s) return { ok: true, found: false, id: null, last: null, trail: [], status: null, name: null };
-  return {
-    ok: true, found: true, id: s.id, name: s.name, status: s.status, last: s.last, trail: s.trail,
-    orderDetail: s.orderDetail || '', destination: s.destination || '',
-    updatedAt: s.updatedAt, serverTime: Date.now(),
-  };
+function findSession(id) { if (!id) return null; for (const [k, s] of sessions) if (k.toLowerCase() === String(id).toLowerCase()) return s; return null; }
+function findOrder(id) { if (!id) return null; for (const [k, o] of orders) if (k.toLowerCase() === String(id).toLowerCase()) return o; return null; }
+function findProfileByName(name) {
+  const target = cleanName(name, '').toLowerCase();
+  if (!target) return null;
+  for (const p of riderProfiles.values()) if (p.name.toLowerCase() === target) return p;
+  return null;
 }
-function fleetView() {
+
+function getOrCreateLive(info) {
+  let live = riderLive.get(info.riderId);
   const now = Date.now();
-  const list = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map((s) => ({
-    id: s.id, name: s.name, status: s.status, orderDetail: s.orderDetail || '', destination: s.destination || '',
-    last: s.last, trail: s.trail, updatedAt: s.updatedAt, createdAt: s.createdAt,
-    ageSec: Math.round((now - s.updatedAt) / 1000),
-  }));
-  return { ok: true, count: list.length, riders: list, orders: ordersList(), serverTime: now };
+  if (!live) {
+    live = {
+      riderId: info.riderId,
+      name: info.name,
+      plate: info.plate || '',
+      phone: info.phone || '',
+      isProfile: !!info.isProfile,
+      gpsActive: false,
+      last: null,
+      trail: [],
+      currentOrderId: null,
+      updatedAt: now,
+      lastGpsAt: 0,
+    };
+    riderLive.set(info.riderId, live);
+  } else {
+    live.name = info.name || live.name;
+    if (info.plate !== undefined) live.plate = info.plate;
+    if (info.phone !== undefined) live.phone = info.phone;
+  }
+  return live;
 }
-function broadcastFleet() {
-  if (!supervisors.size) return;
-  const payload = fleetView();
-  for (const res of supervisors) sseSend(res, 'fleet', payload);
+
+function activeOrderForRider(riderId, riderName) {
+  let found = null;
+  for (const o of orders.values()) {
+    if (!['accepted', 'en_route', 'arrived'].includes(o.status)) continue;
+    const matchId = riderId && o.assignedRiderId && o.assignedRiderId === riderId;
+    const matchName = !o.assignedRiderId && riderName && o.assignedRiderName && o.assignedRiderName.toLowerCase() === riderName.toLowerCase();
+    if (matchId || matchName) {
+      if (!found || o.updatedAt > found.updatedAt) found = o;
+    }
+  }
+  return found;
 }
+
+function isGpsLive(live, now) {
+  const t = now || Date.now();
+  return !!(live && live.gpsActive && live.last && live.lastGpsAt && (t - live.lastGpsAt) <= GPS_FRESH_MS);
+}
+
+function computeRiderState(live, currentOrder, now) {
+  const gpsOn = isGpsLive(live, now);
+  if (!gpsOn) return { state: 'offline', ...RIDER_STATES.offline, gpsActive: false };
+  if (currentOrder && ['accepted', 'en_route', 'arrived'].includes(currentOrder.status)) {
+    const info = RIDER_STATES[currentOrder.status] || RIDER_STATES.available;
+    return { state: currentOrder.status, ...info, gpsActive: true };
+  }
+  return { state: 'available', ...RIDER_STATES.available, gpsActive: true };
+}
+
+function extractToken(req, url, body) {
+  const auth = req.headers['authorization'];
+  if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+  if (req.headers['x-rider-token']) return String(req.headers['x-rider-token']).trim();
+  if (body && typeof body.token === 'string' && body.token.trim()) return body.token.trim();
+  const q = url.searchParams.get('token');
+  if (q) return q.trim();
+  return '';
+}
+
+function authRider(req, url, body) {
+  const token = extractToken(req, url, body);
+  if (token) {
+    const sess = riderTokens.get(token);
+    if (!sess) return null;
+    if (sess.isProfile && !riderProfiles.has(sess.riderId)) {
+      riderTokens.delete(token);
+      return null;
+    }
+    sess.lastSeenAt = Date.now();
+    return sess;
+  }
+  // Fallback por nombre + PIN o PIN maestro (compatibilidad con llamadas directas)
+  const pin = body && body.pin !== undefined ? String(body.pin).trim() : (url.searchParams.get('pin') || req.headers['x-rider-pin'] || '');
+  if (!pin) return null;
+  const name = cleanName(body && (body.riderName || body.name), '');
+  if (name) {
+    const prof = findProfileByName(name);
+    if (prof && prof.active !== false && (safeEq(pin, prof.pin) || masterRiderPinOk(pin))) {
+      return { riderId: prof.id, name: prof.name, plate: prof.plate || '', phone: prof.phone || '', isProfile: true };
+    }
+  }
+  if (masterRiderPinOk(pin)) {
+    const fallbackName = name || 'Motorizado';
+    return { riderId: 'master-' + slugify(fallbackName), name: fallbackName, plate: '', phone: '', isProfile: false };
+  }
+  return null;
+}
+
+// ---------- vistas y SSE ----------
 function sseSend(res, event, data) {
   try { res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n'); } catch (_) {}
 }
+
+function publicView(s) {
+  if (!s) return { ok: true, found: false, id: null, last: null, trail: [], status: null, stepStatus: null, name: null };
+  return {
+    ok: true,
+    found: true,
+    id: s.id,
+    name: s.name,
+    status: s.status, // Express-compatible: disponible/recogiendo/en_camino/llegando/entregado
+    stepStatus: s.stepStatus || LEGACY_TO_STEP[s.status] || 'available',
+    color: (RIDER_STATES[s.stepStatus] && RIDER_STATES[s.stepStatus].color) || '#22c55e',
+    last: s.last,
+    trail: s.trail,
+    orderDetail: s.orderDetail || '',
+    destination: s.destination || '',
+    updatedAt: s.updatedAt,
+    serverTime: Date.now(),
+  };
+}
+
+function orderView(o) {
+  const s = findSession(o.id);
+  const live = o.assignedRiderId ? riderLive.get(o.assignedRiderId) : null;
+  const now = Date.now();
+  const riderGpsOn = isGpsLive(live, now);
+  return {
+    ...o,
+    riderName: o.assignedRiderName || o.riderName || '',
+    assignedRiderName: o.assignedRiderName || o.riderName || '',
+    assignedRiderId: o.assignedRiderId || '',
+    isTest: isTestOrder(o),
+    timestamps: o.timestamps || { createdAt: o.createdAt, acceptedAt: o.claimedAt || null, enRouteAt: null, arrivedAt: null, completedAt: null },
+    rider: live
+      ? { id: live.riderId, name: live.name, gpsActive: riderGpsOn, last: live.last, updatedAt: live.updatedAt }
+      : (s ? { name: s.name, status: s.status, last: s.last, updatedAt: s.updatedAt } : null),
+  };
+}
+
+function ordersList() {
+  return [...orders.values()]
+    .filter((o) => o.status !== 'cancelado')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 200)
+    .map(orderView);
+}
+
+function supervisorRidersView(includePins) {
+  const now = Date.now();
+  const out = [];
+  const seenIds = new Set();
+
+  // 1. Todos los perfiles creados por el supervisor
+  for (const p of riderProfiles.values()) {
+    seenIds.add(p.id);
+    const live = riderLive.get(p.id) || null;
+    const curOrder = activeOrderForRider(p.id, p.name);
+    const st = computeRiderState(live, curOrder, now);
+    const entry = {
+      id: p.id,
+      name: p.name,
+      phone: p.phone || '',
+      plate: p.plate || '',
+      active: p.active !== false,
+      isProfile: true,
+      createdAt: p.createdAt,
+      state: st.state,
+      stateLabel: st.label,
+      color: st.color,
+      gpsActive: st.gpsActive,
+      last: live ? live.last : null,
+      trail: live ? live.trail : [],
+      updatedAt: live ? live.updatedAt : p.createdAt,
+      lastGpsAt: live ? live.lastGpsAt : 0,
+      ageSec: live && live.lastGpsAt ? Math.max(0, Math.round((now - live.lastGpsAt) / 1000)) : null,
+      currentOrder: curOrder ? { id: curOrder.id, status: curOrder.status, customerName: curOrder.customerName, address: curOrder.address } : null,
+    };
+    if (includePins) entry.pin = p.pin;
+    out.push(entry);
+  }
+
+  // 2. Motorizados efimeros conectados con PIN maestro (si existen)
+  for (const live of riderLive.values()) {
+    if (seenIds.has(live.riderId)) continue;
+    const curOrder = activeOrderForRider(live.riderId, live.name);
+    const st = computeRiderState(live, curOrder, now);
+    out.push({
+      id: live.riderId,
+      name: live.name,
+      phone: live.phone || '',
+      plate: live.plate || '',
+      active: true,
+      isProfile: false,
+      createdAt: live.updatedAt,
+      state: st.state,
+      stateLabel: st.label,
+      color: st.color,
+      gpsActive: st.gpsActive,
+      last: live.last,
+      trail: live.trail,
+      updatedAt: live.updatedAt,
+      lastGpsAt: live.lastGpsAt,
+      ageSec: live.lastGpsAt ? Math.max(0, Math.round((now - live.lastGpsAt) / 1000)) : null,
+      currentOrder: curOrder ? { id: curOrder.id, status: curOrder.status, customerName: curOrder.customerName, address: curOrder.address } : null,
+    });
+  }
+
+  // Orden: primero con GPS activo, luego por nombre
+  out.sort((a, b) => (b.gpsActive ? 1 : 0) - (a.gpsActive ? 1 : 0) || a.name.localeCompare(b.name));
+  return out;
+}
+
+function fleetView() {
+  const now = Date.now();
+  const riders = supervisorRidersView(true);
+  const allOrders = ordersList();
+  return {
+    ok: true,
+    count: riders.length,
+    onlineCount: riders.filter((r) => r.gpsActive).length,
+    riders,
+    orders: allOrders,
+    serverTime: now,
+  };
+}
+
 function broadcast(s) {
   const set = subscribers.get(s.id);
   if (!set) return;
   const payload = publicView(s);
   for (const res of set) sseSend(res, 'update', payload);
 }
-// nota: el aviso a supervisores se hace en broadcastFleet()
 function broadcastDeleted(id) {
   broadcastFleet();
   const set = subscribers.get(id);
   if (!set) return;
   for (const res of set) sseSend(res, 'deleted', { ok: true, id, deleted: true });
 }
+function broadcastFleet() {
+  if (!supervisors.size) return;
+  const payload = fleetView();
+  for (const res of supervisors) sseSend(res, 'fleet', payload);
+}
+function broadcastOrders() {
+  if (!orderSubs.size) return;
+  const payload = { ok: true, orders: ordersList(), serverTime: Date.now() };
+  for (const res of orderSubs) sseSend(res, 'orders', payload);
+}
 
-// ---------- estáticos ----------
+// ---------- estaticos ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json; charset=utf-8',
@@ -167,15 +466,14 @@ function serveFile(res, rel, method) {
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('No encontrado'); }
     const ext = path.extname(file).toLowerCase();
-    const cache = ext === '.html' ? 'no-cache' : 'public, max-age=3600';
+    const cache = ext === '.html' ? 'no-cache, no-store, must-revalidate' : 'public, max-age=3600';
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Content-Length': st.size, 'Cache-Control': cache });
     if (method === 'HEAD') return res.end();
     fs.createReadStream(file).pipe(res);
   });
 }
 
-// ---------- pedidos ----------
-function cleanText(v, max) { if (typeof v !== 'string' && typeof v !== 'number') return ''; return String(v).replace(/[<>]/g, '').trim().slice(0, max); }
+// ---------- helpers de pedidos ----------
 function cleanItems(v) {
   if (typeof v === 'string') return v.trim() ? [{ name: cleanText(v, 80), qty: 1, price: null }] : [];
   if (!Array.isArray(v)) return [];
@@ -187,110 +485,272 @@ function cleanItems(v) {
     return { name: cleanText(it.name, 80) || 'Producto', qty, price: price !== null && price >= 0 ? +price.toFixed(2) : null };
   }).filter(Boolean);
 }
-function itemsSummary(items) { return items.map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ').slice(0, 120); }
-function isTestOrder(o) { return !!o && (o.isTest === true || /^PRUEBA/i.test(o.id || '')); }
+function itemsSummary(items) { return (items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ').slice(0, 140); }
+function isTestOrder(o) { return !!o && (o.isTest === true || /^PRUEBA-/i.test(o.id || '')); }
 function nextOrderId(isTest) {
   if (isTest) { do { testSeq++; } while (orders.has('PRUEBA-' + String(testSeq).padStart(2, '0'))); return 'PRUEBA-' + String(testSeq).padStart(2, '0'); }
   do { orderSeq++; } while (orders.has('SH-' + orderSeq));
   return 'SH-' + orderSeq;
 }
-function orderView(o) {
-  const rider = findSession(o.id);
-  return { ...o, isTest: isTestOrder(o), rider: rider ? { name: rider.name, status: rider.status, last: rider.last, updatedAt: rider.updatedAt } : null };
-}
-function ordersList() {
-  return [...orders.values()].filter((o) => o.status !== 'cancelado').sort((a, b) => b.createdAt - a.createdAt).slice(0, 200).map(orderView);
-}
-function broadcastOrders() {
-  if (!orderSubs.size) return;
-  const payload = { ok: true, orders: ordersList(), serverTime: Date.now() };
-  for (const res of orderSubs) sseSend(res, 'orders', payload);
-}
-function findOrder(id) { if (!id) return null; for (const [k, o] of orders) if (k.toLowerCase() === String(id).toLowerCase()) return o; return null; }
-function syncOrderFromRider(s) {
-  const o = findOrder(s.id);
-  if (!o || !['recogiendo', 'en_camino', 'llegando', 'entregado'].includes(s.status)) return;
-  if (o.status !== s.status) { o.status = s.status; o.updatedAt = Date.now(); if (!o.riderName) o.riderName = s.name; scheduleSaveOrders(); broadcastOrders(); }
+
+function syncOrderSession(o, live) {
+  if (!o) return null;
+  const now = Date.now();
+  let s = sessions.get(o.id) || findSession(o.id);
+  if (!s) {
+    prune();
+    s = {
+      id: o.id,
+      name: o.assignedRiderName || (live && live.name) || 'Motorizado',
+      status: STEP_TO_EXPRESS[o.status] || 'disponible',
+      stepStatus: o.status,
+      orderDetail: itemsSummary(o.items),
+      destination: o.address || '',
+      last: live && live.last ? live.last : null,
+      trail: live && live.last ? [live.last] : [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    sessions.set(o.id, s);
+  } else {
+    s.name = o.assignedRiderName || (live && live.name) || s.name;
+    s.status = STEP_TO_EXPRESS[o.status] || s.status;
+    s.stepStatus = o.status;
+    s.orderDetail = itemsSummary(o.items) || s.orderDetail;
+    s.destination = o.address || s.destination;
+    if (live && live.last) {
+      s.last = live.last;
+      const prev = s.trail[s.trail.length - 1];
+      if (!prev || Math.abs(prev.lat - live.last.lat) > 0.00002 || Math.abs(prev.lng - live.last.lng) > 0.00002) {
+        s.trail.push(live.last);
+        if (s.trail.length > TRAIL_MAX) s.trail.splice(0, s.trail.length - TRAIL_MAX);
+      }
+    }
+    s.updatedAt = now;
+  }
+  scheduleSave();
+  broadcast(s);
+  return s;
 }
 
 // ---------- rutas API ----------
 async function handleApi(req, res, url, pathname) {
   if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
-    return sendJson(res, 200, { ok: true, riders: sessions.size, sessions: sessions.size, time: new Date().toISOString() });
+    return sendJson(res, 200, {
+      ok: true,
+      riders: riderProfiles.size,
+      onlineRiders: [...riderLive.values()].filter((l) => isGpsLive(l)).length,
+      orders: orders.size,
+      sessions: sessions.size,
+      time: new Date().toISOString(),
+    });
   }
-  if (pathname === '/api/rider/location' && req.method === 'POST') {
-    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON inválido' }); }
-    if (!pinOk(b.pin)) return sendJson(res, 401, { ok: false, error: 'PIN incorrecto' });
-    const id = normalizeId(b.id);
-    if (!id) return sendJson(res, 400, { ok: false, error: 'Código inválido (letras, números, - o _)' });
-    const lat = num(b.lat), lng = num(b.lng);
-    if (lat === null || lng === null || lat < -90 || lat > 90 || lng < -180 || lng > 180) return sendJson(res, 400, { ok: false, error: 'Coordenadas inválidas' });
+
+  // ---- Nombres publicos de motorizados para autocompletar login (sin PINs) ----
+  if (pathname === '/api/rider/names' && req.method === 'GET') {
+    const names = [...riderProfiles.values()].filter((p) => p.active !== false).map((p) => p.name).sort((a, b) => a.localeCompare(b));
+    return sendJson(res, 200, { ok: true, names });
+  }
+
+  // ---- Login / Logout / Me del Motorizado ----
+  if (pathname === '/api/rider/login' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const name = cleanName(b.name, '');
+    const pin = String(b.pin === undefined || b.pin === null ? '' : b.pin).trim();
+    if (!name) return sendJson(res, 400, { ok: false, error: 'Ingresa tu nombre de motorizado' });
+    if (!pin) return sendJson(res, 400, { ok: false, error: 'Ingresa tu PIN' });
+
+    const prof = findProfileByName(name);
+    let identity = null;
+    if (prof) {
+      if (prof.active === false) return sendJson(res, 403, { ok: false, error: 'Este perfil de motorizado esta desactivado' });
+      if (safeEq(pin, prof.pin) || masterRiderPinOk(pin)) {
+        identity = { riderId: prof.id, name: prof.name, plate: prof.plate || '', phone: prof.phone || '', isProfile: true };
+      } else {
+        return sendJson(res, 401, { ok: false, error: 'Nombre o PIN incorrecto' });
+      }
+    } else if (masterRiderPinOk(pin)) {
+      identity = { riderId: 'master-' + slugify(name), name, plate: '', phone: '', isProfile: false };
+    } else {
+      return sendJson(res, 401, { ok: false, error: 'Nombre o PIN incorrecto. Pide tu perfil al supervisor.' });
+    }
+
+    const token = crypto.randomBytes(24).toString('hex');
     const now = Date.now();
-    let s = sessions.get(id) || findSession(id);
-    if (!s) { prune(); s = { id, name: 'Motorizado', status: 'disponible', orderDetail: '', destination: '', last: null, trail: [], createdAt: now, updatedAt: now }; sessions.set(id, s); }
+    riderTokens.set(token, { token, ...identity, createdAt: now, lastSeenAt: now });
+    const live = getOrCreateLive(identity);
+    const curOrder = activeOrderForRider(identity.riderId, identity.name);
+    const st = computeRiderState(live, curOrder, now);
+    broadcastFleet();
+    return sendJson(res, 200, {
+      ok: true,
+      token,
+      rider: {
+        id: identity.riderId,
+        name: identity.name,
+        plate: identity.plate,
+        phone: identity.phone,
+        state: st.state,
+        stateLabel: st.label,
+        color: st.color,
+        gpsActive: st.gpsActive,
+      },
+    });
+  }
+
+  if (pathname === '/api/rider/logout' && req.method === 'POST') {
+    let b = {}; try { b = await readJson(req); } catch (_) {}
+    const token = extractToken(req, url, b);
+    const sess = token ? riderTokens.get(token) : null;
+    if (token) riderTokens.delete(token);
+    if (sess) {
+      const live = riderLive.get(sess.riderId);
+      if (live) { live.gpsActive = false; live.updatedAt = Date.now(); }
+      broadcastFleet();
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/rider/me' && req.method === 'GET') {
+    const rider = authRider(req, url, null);
+    if (!rider) return sendJson(res, 401, { ok: false, error: 'Sesion invalida o expirada' });
+    const live = getOrCreateLive(rider);
+    const curOrder = activeOrderForRider(rider.riderId, rider.name);
+    const st = computeRiderState(live, curOrder, Date.now());
+    return sendJson(res, 200, {
+      ok: true,
+      rider: {
+        id: rider.riderId,
+        name: rider.name,
+        plate: rider.plate || '',
+        phone: rider.phone || '',
+        state: st.state,
+        stateLabel: st.label,
+        color: st.color,
+        gpsActive: st.gpsActive,
+        last: live.last,
+      },
+      activeOrder: curOrder ? orderView(curOrder) : null,
+      serverTime: Date.now(),
+    });
+  }
+
+  // ---- GPS encendido/apagado del Motorizado ----
+  if (pathname === '/api/rider/gps' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const rider = authRider(req, url, b);
+    if (!rider) return sendJson(res, 401, { ok: false, error: 'Sesion invalida. Inicia sesion nuevamente.' });
+    const live = getOrCreateLive(rider);
+    const now = Date.now();
+    if (b.active === false) {
+      live.gpsActive = false;
+      live.updatedAt = now;
+    } else if (b.active === true && live.last) {
+      live.gpsActive = true;
+      live.lastGpsAt = now;
+      live.updatedAt = now;
+    }
+    const curOrder = activeOrderForRider(rider.riderId, rider.name);
+    const st = computeRiderState(live, curOrder, now);
+    broadcastFleet();
+    broadcastOrders();
+    return sendJson(res, 200, { ok: true, gpsActive: st.gpsActive, state: st.state, stateLabel: st.label, color: st.color });
+  }
+
+  // ---- Ubicacion GPS del Motorizado ----
+  if (pathname === '/api/rider/location' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const rider = authRider(req, url, b);
+    if (!rider) return sendJson(res, 401, { ok: false, error: 'Sesion invalida o PIN incorrecto' });
+    const lat = num(b.lat), lng = num(b.lng);
+    if (lat === null || lng === null || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return sendJson(res, 400, { ok: false, error: 'Coordenadas invalidas' });
+    }
+    const now = Date.now();
     const acc = num(b.accuracy), spd = num(b.speed), hdg = num(b.heading);
     const point = {
-      lat: +lat.toFixed(6), lng: +lng.toFixed(6),
+      lat: +lat.toFixed(6),
+      lng: +lng.toFixed(6),
       accuracy: acc !== null && acc >= 0 ? Math.round(acc) : null,
       speed: spd !== null && spd >= 0 ? +spd.toFixed(2) : null,
       heading: hdg !== null && hdg >= 0 ? Math.round(hdg) % 360 : null,
-      t: now, sim: b.sim === true,
+      t: now,
+      sim: b.sim === true,
     };
-    s.last = point;
-    s.name = cleanName(b.name, s.name || 'Motorizado');
-    s.orderDetail = cleanDetail(b.orderDetail, s.orderDetail);
-    s.destination = cleanDetail(b.destination, s.destination);
-    if (typeof b.status === 'string' && STATUSES.includes(b.status)) s.status = b.status;
-    const prev = s.trail[s.trail.length - 1];
+
+    const live = getOrCreateLive(rider);
+    live.gpsActive = true;
+    live.last = point;
+    live.lastGpsAt = now;
+    live.updatedAt = now;
+    const prev = live.trail[live.trail.length - 1];
     if (!prev || Math.abs(prev.lat - point.lat) > 0.00002 || Math.abs(prev.lng - point.lng) > 0.00002) {
-      s.trail.push(point);
-      if (s.trail.length > TRAIL_MAX) s.trail.splice(0, s.trail.length - TRAIL_MAX);
+      live.trail.push(point);
+      if (live.trail.length > TRAIL_MAX) live.trail.splice(0, live.trail.length - TRAIL_MAX);
     }
-    s.updatedAt = now;
-    scheduleSave();
-    syncOrderFromRider(s);
-    broadcast(s);
+
+    // Sincronizar con el pedido activo (para Express y /mapa?id=...)
+    const curOrder = activeOrderForRider(rider.riderId, rider.name) || (b.id ? findOrder(normalizeId(b.id)) : null);
+    if (curOrder) {
+      live.currentOrderId = curOrder.id;
+      syncOrderSession(curOrder, live);
+    } else if (b.id) {
+      // Compatibilidad legacy si alguien envia id libre sin pedido
+      const legacyId = normalizeId(b.id);
+      if (legacyId) {
+        let s = sessions.get(legacyId) || findSession(legacyId);
+        if (!s) {
+          prune();
+          s = { id: legacyId, name: rider.name, status: 'disponible', stepStatus: 'available', orderDetail: '', destination: '', last: point, trail: [point], createdAt: now, updatedAt: now };
+          sessions.set(legacyId, s);
+        } else {
+          s.last = point; s.name = rider.name; s.updatedAt = now;
+          const sp = s.trail[s.trail.length - 1];
+          if (!sp || Math.abs(sp.lat - point.lat) > 0.00002 || Math.abs(sp.lng - point.lng) > 0.00002) {
+            s.trail.push(point);
+            if (s.trail.length > TRAIL_MAX) s.trail.splice(0, s.trail.length - TRAIL_MAX);
+          }
+        }
+        scheduleSave();
+        broadcast(s);
+      }
+    }
+
+    const st = computeRiderState(live, curOrder, now);
     broadcastFleet();
-    return sendJson(res, 200, { ok: true, id: s.id, status: s.status, receivedAt: now, trailLength: s.trail.length });
+    return sendJson(res, 200, {
+      ok: true,
+      riderId: rider.riderId,
+      orderId: curOrder ? curOrder.id : null,
+      gpsActive: true,
+      state: st.state,
+      stateLabel: st.label,
+      color: st.color,
+      receivedAt: now,
+      trailLength: live.trail.length,
+    });
   }
-  if (pathname === '/api/rider/status' && req.method === 'POST') {
-    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON inválido' }); }
-    if (!pinOk(b.pin)) return sendJson(res, 401, { ok: false, error: 'PIN incorrecto' });
-    const id = normalizeId(b.id);
-    if (!id) return sendJson(res, 400, { ok: false, error: 'Código inválido' });
-    if (!STATUSES.includes(b.status)) return sendJson(res, 400, { ok: false, error: 'Estado inválido', allowed: STATUSES });
-    const now = Date.now();
-    let s = sessions.get(id) || findSession(id);
-    if (!s) { prune(); s = { id, name: 'Motorizado', status: b.status, orderDetail: '', destination: '', last: null, trail: [], createdAt: now, updatedAt: now }; sessions.set(id, s); }
-    s.status = b.status;
-    s.name = cleanName(b.name, s.name || 'Motorizado');
-    s.orderDetail = cleanDetail(b.orderDetail, s.orderDetail);
-    s.destination = cleanDetail(b.destination, s.destination);
-    s.updatedAt = now;
-    scheduleSave();
-    syncOrderFromRider(s);
-    broadcast(s);
-    broadcastFleet();
-    return sendJson(res, 200, { ok: true, id: s.id, status: s.status });
-  }
+
+  // ---- Tracking publico por pedido (Express y /mapa?id=...) ----
   if (pathname === '/api/rider/live' && req.method === 'GET') {
     const id = normalizeId(url.searchParams.get('id') || 'SH-01');
-    if (!id) return sendJson(res, 400, { ok: false, error: 'Código inválido' });
+    if (!id) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
     const s = findSession(id);
     const view = publicView(s);
     if (!s) view.id = id;
     return sendJson(res, 200, view);
   }
+
   if (pathname === '/api/rider/stream' && req.method === 'GET') {
     const id = normalizeId(url.searchParams.get('id') || 'SH-01');
-    if (!id) return sendJson(res, 400, { ok: false, error: 'Código inválido' });
+    if (!id) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
     const s = findSession(id);
     const key = s ? s.id : id;
     res.writeHead(200, {
       ...CORS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
     });
-    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n'); // relleno inicial para que proxies/túneles no retengan el stream
+    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n');
     const view = publicView(s); if (!s) view.id = id;
     sseSend(res, 'snapshot', view);
     if (!subscribers.has(key)) subscribers.set(key, new Set());
@@ -299,105 +759,286 @@ async function handleApi(req, res, url, pathname) {
     req.on('close', () => { clearInterval(hb); const set = subscribers.get(key); if (set) { set.delete(res); if (!set.size) subscribers.delete(key); } });
     return;
   }
-  if (pathname === '/api/rider/session' && req.method === 'DELETE') {
-    const id = normalizeId(url.searchParams.get('id'));
-    const pin = url.searchParams.get('pin') || req.headers['x-rider-pin'];
-    if (!pinOk(pin)) return sendJson(res, 401, { ok: false, error: 'PIN incorrecto' });
-    if (!id) return sendJson(res, 400, { ok: false, error: 'Código inválido' });
-    const s = findSession(id);
-    if (s) { sessions.delete(s.id); broadcastDeleted(s.id); scheduleSave(); }
-    return sendJson(res, 200, { ok: true, id: s ? s.id : id, deleted: !!s });
-  }
+
+  // ---- Supervisor: flota y SSE ----
   if (pathname === '/api/supervisor/fleet' && req.method === 'GET') {
-    const pin = url.searchParams.get('pin') || req.headers['x-supervisor-pin'];
-    if (!supPinOk(pin)) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
     prune();
     return sendJson(res, 200, fleetView());
   }
+
   if (pathname === '/api/supervisor/stream' && req.method === 'GET') {
-    const pin = url.searchParams.get('pin') || req.headers['x-supervisor-pin'];
-    if (!supPinOk(pin)) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
     res.writeHead(200, {
       ...CORS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
     });
-    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n'); // relleno inicial para que proxies/túneles no retengan el stream
+    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n');
     sseSend(res, 'fleet', fleetView());
     supervisors.add(res);
     const hb = setInterval(() => { try { res.write(': ping ' + Date.now() + '\n\n'); } catch (_) {} }, 15000);
     req.on('close', () => { clearInterval(hb); supervisors.delete(res); });
     return;
   }
+
+  // ---- Supervisor: CRUD de perfiles de motorizados ----
+  if (pathname === '/api/supervisor/riders' && req.method === 'GET') {
+    if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    return sendJson(res, 200, { ok: true, riders: supervisorRidersView(true), serverTime: Date.now() });
+  }
+
+  if (pathname === '/api/supervisor/riders' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const supPin = req.headers['x-supervisor-pin'] || url.searchParams.get('pin') || b.supervisorPin || ((b.riderPin || b.pinCode) ? b.pin : '');
+    if (!supPinOk(supPin)) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    const name = cleanName(b.name, '');
+    const riderPin = cleanText(b.riderPin !== undefined ? b.riderPin : (b.pinCode !== undefined ? b.pinCode : b.pin), 20);
+    if (!name) return sendJson(res, 400, { ok: false, error: 'Ingresa el nombre del motorizado' });
+    if (!riderPin || riderPin.length < 3) return sendJson(res, 400, { ok: false, error: 'Ingresa un PIN de al menos 3 caracteres para el motorizado' });
+    if (findProfileByName(name)) return sendJson(res, 409, { ok: false, error: 'Ya existe un motorizado con ese nombre' });
+
+    const id = 'RDR-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const profile = {
+      id,
+      name,
+      pin: riderPin,
+      phone: cleanText(b.phone, 24),
+      plate: cleanText(b.plate, 24),
+      active: true,
+      createdAt: Date.now(),
+    };
+    riderProfiles.set(id, profile);
+    scheduleSaveRiders();
+    broadcastFleet();
+    return sendJson(res, 201, { ok: true, rider: profile });
+  }
+
+  const delRiderMatch = pathname.match(/^\/api\/supervisor\/riders\/([^/]+)$/);
+  if (delRiderMatch && req.method === 'DELETE') {
+    if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    const id = decodeURIComponent(delRiderMatch[1]);
+    const existed = riderProfiles.delete(id);
+    if (!existed) return sendJson(res, 404, { ok: false, error: 'Motorizado no encontrado' });
+    for (const [tok, s] of riderTokens) if (s.riderId === id) riderTokens.delete(tok);
+    riderLive.delete(id);
+    scheduleSaveRiders();
+    broadcastFleet();
+    return sendJson(res, 200, { ok: true, id, deleted: true });
+  }
+
+  // ---- Pedidos: crear, listar, ver, SSE ----
   if (pathname === '/api/orders' && req.method === 'POST') {
-    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON inválido' }); }
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
     const givenId = typeof b.id === 'string' && b.id.trim() ? normalizeId(b.id) : null;
-    if (typeof b.id === 'string' && b.id.trim() && !givenId) return sendJson(res, 400, { ok: false, error: 'Código inválido' });
-    const staffPin = b.pin !== undefined ? b.pin : (url.searchParams.get('pin'));
-    const isStaff = pinOk(staffPin) || supPinOk(staffPin);
-    let isTest = b.isTest === true || b.isTest === 'true' || (givenId && /^PRUEBA/i.test(givenId));
+    if (typeof b.id === 'string' && b.id.trim() && !givenId) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
+    const isSup = supPinOk(getSupPin(req, url, b));
+    const isRider = !!authRider(req, url, b);
+    const isStaff = isSup || isRider;
+    const isTest = b.isTest === true || b.isTest === 'true' || (givenId && /^PRUEBA-/i.test(givenId));
     if (isTest && !isStaff) return sendJson(res, 401, { ok: false, error: 'Los pedidos de prueba requieren PIN' });
     let id = givenId;
-    if (id && findOrder(id)) return sendJson(res, 409, { ok: false, error: 'Ya existe un pedido con ese código' });
+    if (id && findOrder(id)) return sendJson(res, 409, { ok: false, error: 'Ya existe un pedido con ese codigo' });
     if (!id) id = nextOrderId(isTest);
     const items = cleanItems(b.items);
     const total = num(b.total);
     const now = Date.now();
     const o = {
-      id, items, total: total !== null && total >= 0 ? +total.toFixed(2) : null,
-      customerName: cleanText(b.customerName, 60), address: cleanText(b.address, 160), notes: cleanText(b.notes, 200),
-      phone: cleanText(b.phone, 20), payment: cleanText(b.payment, 30),
-      isTest: !!isTest, source: cleanText(b.source, 30) || 'web', status: 'pendiente', riderName: '',
-      createdAt: now, updatedAt: now,
+      id,
+      items,
+      total: total !== null && total >= 0 ? +total.toFixed(2) : null,
+      customerName: cleanText(b.customerName, 60),
+      address: cleanText(b.address, 160),
+      notes: cleanText(b.notes, 200),
+      phone: cleanText(b.phone, 24),
+      payment: cleanText(b.payment, 30),
+      isTest: !!isTest,
+      source: cleanText(b.source, 30) || 'web',
+      status: 'pendiente',
+      assignedRiderId: '',
+      assignedRiderName: '',
+      riderName: '',
+      claimedAt: null,
+      timestamps: {
+        createdAt: now,
+        acceptedAt: null,
+        enRouteAt: null,
+        arrivedAt: null,
+        completedAt: null,
+      },
+      createdAt: now,
+      updatedAt: now,
     };
-    if (orders.size > 2000) { const old = [...orders.values()].filter((x) => x.status === 'entregado').sort((a, c) => a.updatedAt - c.updatedAt)[0]; if (old) orders.delete(old.id); }
+    if (orders.size > 2000) {
+      const old = [...orders.values()].filter((x) => x.status === 'completed').sort((a, c) => a.updatedAt - c.updatedAt)[0];
+      if (old) orders.delete(old.id);
+    }
     orders.set(id, o);
     scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
     return sendJson(res, 201, { ok: true, id, order: orderView(o) });
   }
+
   if (pathname === '/api/orders' && req.method === 'GET') {
     const id = url.searchParams.get('id');
-    if (id) { const o = findOrder(normalizeId(id)); if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' }); return sendJson(res, 200, { ok: true, order: orderView(o) }); }
+    if (id) {
+      const o = findOrder(normalizeId(id));
+      if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
+      return sendJson(res, 200, { ok: true, order: orderView(o) });
+    }
     const list = ordersList();
     return sendJson(res, 200, { ok: true, count: list.length, orders: list, serverTime: Date.now() });
   }
+
   if (pathname === '/api/orders/stream' && req.method === 'GET') {
-    res.writeHead(200, { ...CORS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n'); // relleno inicial para que proxies/túneles no retengan el stream
+    res.writeHead(200, {
+      ...CORS, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
+    });
+    res.write('retry: 3000\n:' + ' '.repeat(2048) + '\n\n');
     sseSend(res, 'orders', { ok: true, orders: ordersList(), serverTime: Date.now() });
     orderSubs.add(res);
     const hb = setInterval(() => { try { res.write(': ping ' + Date.now() + '\n\n'); } catch (_) {} }, 15000);
     req.on('close', () => { clearInterval(hb); orderSubs.delete(res); });
     return;
   }
-  if (pathname === '/api/orders/assign' && req.method === 'POST') {
-    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON inválido' }); }
-    if (!(pinOk(b.pin) || supPinOk(b.pin))) return sendJson(res, 401, { ok: false, error: 'PIN incorrecto' });
-    const o = findOrder(normalizeId(b.orderId || b.id));
+
+  // ---- Limpieza de pedidos de prueba (SOLO isTest === true o PRUEBA-*) ----
+  if (pathname === '/api/orders/tests' && req.method === 'DELETE') {
+    if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    const removed = [];
+    for (const [k, o] of orders) {
+      if (o.isTest === true || /^PRUEBA-/i.test(o.id)) {
+        orders.delete(k);
+        removed.push(o.id);
+      }
+    }
+    const removedSessions = [];
+    for (const id of removed) {
+      const s = findSession(id);
+      if (s) { sessions.delete(s.id); broadcastDeleted(s.id); removedSessions.push(s.id); }
+      for (const live of riderLive.values()) if (live.currentOrderId === id) live.currentOrderId = null;
+    }
+    scheduleSaveOrders();
+    scheduleSave();
+    broadcastOrders();
+    broadcastFleet();
+    return sendJson(res, 200, { ok: true, removed, removedSessions });
+  }
+
+  // ---- Aceptar pedido (Paso 1: accepted) ----
+  const claimMatch = pathname.match(/^\/api\/orders\/([^/]+)\/claim$/);
+  if (claimMatch && req.method === 'POST') {
+    let b = {}; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const rider = authRider(req, url, b);
+    if (!rider) return sendJson(res, 401, { ok: false, error: 'Inicia sesion como motorizado para aceptar pedidos.' });
+    const o = findOrder(normalizeId(decodeURIComponent(claimMatch[1])));
     if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
-    const st = typeof b.status === 'string' && ORDER_STATUSES.includes(b.status) ? b.status : 'tomado';
-    o.status = st;
-    o.riderName = cleanName(b.riderName || b.name, o.riderName || '');
-    o.updatedAt = Date.now();
+
+    const live = getOrCreateLive(rider);
+    const now = Date.now();
+    if (!isGpsLive(live, now)) {
+      return sendJson(res, 400, { ok: false, code: 'GPS_REQUIRED', error: 'Debes activar tu GPS en vivo para aceptar pedidos.' });
+    }
+    if (o.status !== 'pendiente' && o.assignedRiderId !== rider.riderId) {
+      return sendJson(res, 409, { ok: false, error: 'Este pedido ya fue aceptado por ' + (o.assignedRiderName || 'otro motorizado') });
+    }
+    const otherActive = activeOrderForRider(rider.riderId, rider.name);
+    if (otherActive && otherActive.id !== o.id) {
+      return sendJson(res, 409, { ok: false, error: 'Ya tienes el pedido ' + otherActive.id + ' en curso. Finalizalo antes de aceptar otro.' });
+    }
+
+    o.status = 'accepted';
+    o.assignedRiderId = rider.riderId;
+    o.assignedRiderName = rider.name;
+    o.riderName = rider.name;
+    o.claimedAt = o.claimedAt || now;
+    o.timestamps = o.timestamps || { createdAt: o.createdAt, acceptedAt: null, enRouteAt: null, arrivedAt: null, completedAt: null };
+    o.timestamps.acceptedAt = o.timestamps.acceptedAt || now;
+    o.updatedAt = now;
+    live.currentOrderId = o.id;
+    live.updatedAt = now;
+
+    syncOrderSession(o, live);
     scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
     return sendJson(res, 200, { ok: true, order: orderView(o) });
   }
-  if (pathname === '/api/orders/tests' && req.method === 'DELETE') {
-    const pin = url.searchParams.get('pin') || req.headers['x-supervisor-pin'];
-    if (!supPinOk(pin)) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
-    // Regla estricta: solo se borran pedidos marcados explícitamente como prueba (isTest === true o código PRUEBA-..).
-    const removed = [];
-    for (const [k, o] of orders) if (o.isTest === true || /^PRUEBA-/i.test(o.id)) { orders.delete(k); removed.push(o.id); }
-    const removedSessions = [];
-    for (const id of removed) { const s = findSession(id); if (s) { sessions.delete(s.id); broadcastDeleted(s.id); removedSessions.push(s.id); } }
-    scheduleSaveOrders(); scheduleSave();
+
+  // ---- Avanzar estado del pedido (Pasos 1->2->3->4) ----
+  const statusMatch = pathname.match(/^\/api\/orders\/([^/]+)\/status$/);
+  if (statusMatch && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const isSup = supPinOk(getSupPin(req, url, b));
+    const rider = isSup ? null : authRider(req, url, b);
+    if (!isSup && !rider) return sendJson(res, 401, { ok: false, error: 'Sesion invalida. Inicia sesion nuevamente.' });
+
+    const o = findOrder(normalizeId(decodeURIComponent(statusMatch[1])));
+    if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
+
+    const rawNext = String(b.status || '').trim();
+    const nextStatus = LEGACY_TO_STEP[rawNext] || rawNext;
+    if (!STEP_ORDER.includes(nextStatus)) {
+      return sendJson(res, 400, { ok: false, error: 'Estado invalido', allowed: STEP_ORDER });
+    }
+
+    const now = Date.now();
+    let live = null;
+    if (rider) {
+      live = getOrCreateLive(rider);
+      if (!isGpsLive(live, now)) {
+        return sendJson(res, 400, { ok: false, code: 'GPS_REQUIRED', error: 'Activa tu GPS en vivo para actualizar el estado del pedido.' });
+      }
+      if (o.assignedRiderId && o.assignedRiderId !== rider.riderId) {
+        return sendJson(res, 403, { ok: false, error: 'Este pedido pertenece a ' + (o.assignedRiderName || 'otro motorizado') });
+      }
+      if (!o.assignedRiderId) {
+        o.assignedRiderId = rider.riderId;
+        o.assignedRiderName = rider.name;
+        o.riderName = rider.name;
+      }
+    } else if (o.assignedRiderId) {
+      live = riderLive.get(o.assignedRiderId) || null;
+    }
+
+    const curIdx = STEP_ORDER.indexOf(o.status);
+    const nextIdx = STEP_ORDER.indexOf(nextStatus);
+    if (curIdx >= 0 && nextIdx < curIdx) {
+      return sendJson(res, 400, { ok: false, error: 'No se puede retroceder el estado del pedido' });
+    }
+
+    o.status = nextStatus;
+    o.timestamps = o.timestamps || { createdAt: o.createdAt, acceptedAt: null, enRouteAt: null, arrivedAt: null, completedAt: null };
+    if (nextStatus === 'accepted') o.timestamps.acceptedAt = o.timestamps.acceptedAt || now;
+    if (nextStatus === 'en_route') { o.timestamps.acceptedAt = o.timestamps.acceptedAt || now; o.timestamps.enRouteAt = o.timestamps.enRouteAt || now; }
+    if (nextStatus === 'arrived') { o.timestamps.acceptedAt = o.timestamps.acceptedAt || now; o.timestamps.enRouteAt = o.timestamps.enRouteAt || now; o.timestamps.arrivedAt = o.timestamps.arrivedAt || now; }
+    if (nextStatus === 'completed') {
+      o.timestamps.acceptedAt = o.timestamps.acceptedAt || now;
+      o.timestamps.enRouteAt = o.timestamps.enRouteAt || now;
+      o.timestamps.arrivedAt = o.timestamps.arrivedAt || now;
+      o.timestamps.completedAt = now;
+      if (live && live.currentOrderId === o.id) live.currentOrderId = null;
+    } else if (live) {
+      live.currentOrderId = o.id;
+    }
+    o.updatedAt = now;
+
+    syncOrderSession(o, live);
+    scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
-    return sendJson(res, 200, { ok: true, removed, removedSessions });
+    return sendJson(res, 200, { ok: true, order: orderView(o) });
   }
+
+  // ---- Ver pedido individual: GET /api/orders/:id ----
+  const oneOrderMatch = pathname.match(/^\/api\/orders\/([^/]+)$/);
+  if (oneOrderMatch && req.method === 'GET') {
+    const o = findOrder(normalizeId(decodeURIComponent(oneOrderMatch[1])));
+    if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
+    return sendJson(res, 200, { ok: true, order: orderView(o) });
+  }
+
   return sendJson(res, 404, { ok: false, error: 'Ruta no encontrada' });
 }
 
@@ -408,7 +1049,7 @@ const server = http.createServer(async (req, res) => {
   try { pathname = decodeURIComponent(pathname); } catch (_) {}
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
   if (pathname === '/health' || pathname.startsWith('/api/')) {
-    try { return await handleApi(req, res, url, pathname); } catch (e) { return sendJson(res, 500, { ok: false, error: 'Error interno' }); }
+    try { return await handleApi(req, res, url, pathname); } catch (e) { console.error('[api error]', e); return sendJson(res, 500, { ok: false, error: 'Error interno' }); }
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
   if (pathname === '/' || pathname === '/index.html' || pathname === '/motorizado' || pathname === '/motorizado/') return serveFile(res, 'index.html', req.method);
@@ -421,8 +1062,9 @@ server.headersTimeout = 70000;
 
 loadSessions();
 loadOrders();
+loadRiders();
 server.listen(PORT, HOST, () => {
-  console.log('[motorizadoapp] escuchando en http://' + HOST + ':' + PORT + '  (panel: /  mapa: /mapa?id=SH-01)');
+  console.log('[motorizadoapp] escuchando en http://' + HOST + ':' + PORT + '  (panel: /  supervisor: /supervisor  mapa: /mapa?id=SH-101)');
 });
 function shutdown() { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); }
 process.on('SIGINT', shutdown);
