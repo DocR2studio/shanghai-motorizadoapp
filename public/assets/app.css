@@ -231,3 +231,44 @@ input::placeholder{color:#6d655c}
 .scr-time{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
 .scr-txt{margin-top:2px;color:#e7dfd4;word-break:break-word}
 .rider-edit-form{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+
+
+/* v7: Chat siempre visible, cronometros 4 etapas y modal de llamada in-page */
+.timers-box.timers-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:520px){.timers-box.timers-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.oc-actions-stack{flex-direction:column;align-items:stretch;gap:8px}
+.step-hint{font-size:12px;color:var(--muted);text-align:center;margin-top:-2px;margin-bottom:2px}
+.chat-always-open{margin-top:12px;border:1.5px solid var(--gold-d);border-radius:16px;background:#171412;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.chat-flash .chat-always-open{animation:chatPulse 1.1s ease 2}
+@keyframes chatPulse{0%,100%{border-color:var(--gold-d);box-shadow:0 0 0 0 rgba(217,169,58,.0)}50%{border-color:#f6d475;box-shadow:0 0 0 5px rgba(217,169,58,.35)}}
+.chat-live-pill{font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:#26211d;color:var(--muted);border:1px solid #3a3129;white-space:nowrap}
+.chat-live-pill.has-msg{background:rgba(217,169,58,.18);color:var(--gold-l);border-color:var(--gold-d)}
+.chat-preview{padding:8px 13px;font-size:12.5px;background:rgba(217,169,58,.12);color:#f7e7b8;border-bottom:1px solid rgba(217,169,58,.25);line-height:1.35}
+.chat-preview strong{color:var(--gold-l)}
+.chat-always-open .chat-msgs{max-height:240px;min-height:84px;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+
+/* Modal de llamada de voz in-page */
+.call-modal{position:fixed;inset:0;z-index:2000;display:grid;place-items:center;padding:16px}
+.call-modal[hidden]{display:none}
+.call-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.72);backdrop-filter:blur(4px)}
+.call-sheet{position:relative;z-index:1;width:100%;max-width:420px;background:#1a1715;border:1.5px solid var(--gold-d);border-radius:20px;overflow:hidden;box-shadow:0 24px 60px rgba(0,0,0,.6)}
+.call-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;background:linear-gradient(135deg,#241d15,#181411);border-bottom:1px solid rgba(217,169,58,.28)}
+.call-head strong{display:block;font-size:16px;color:#fff}
+.call-head small{display:block;font-size:11.5px;color:var(--gold-l)}
+.call-x{width:34px;height:34px;border-radius:50%;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:#fff;display:grid;place-items:center;cursor:pointer}
+.call-body{padding:16px}
+.call-status-box{text-align:center;padding:18px 14px;border-radius:14px;background:#12100e;border:1px solid #2c2621;margin-bottom:14px}
+.call-status-box strong{display:block;font-size:16px;color:#fff;margin-bottom:4px}
+.call-status-box span{display:block;font-size:13px;color:var(--muted)}
+.call-status-box.ringing{border-color:#d9a93a;background:rgba(217,169,58,.08)}
+.call-status-box.live{border-color:#22c55e;background:rgba(34,197,94,.08)}
+.call-pulse{width:54px;height:54px;margin:0 auto 10px;border-radius:50%;background:rgba(217,169,58,.18);color:#f3d98a;display:grid;place-items:center;animation:chatPulse 1.4s ease infinite}
+.call-pulse.live{background:rgba(34,197,94,.2);color:#4ade80}
+.call-pulse svg{width:26px;height:26px}
+.call-btns{display:flex;flex-direction:column;gap:9px}
+.btn.call-answer{background:#16a34a;color:#fff;border-color:#22c55e}
+.btn.call-hangup{background:#dc2626;color:#fff;border-color:#ef4444}
+.call-fallback{margin-top:14px;padding-top:12px;border-top:1px solid #2b2520}
+.call-fallback small{display:block;font-size:11.5px;color:var(--muted);margin-bottom:8px}
+.call-fb-row{display:flex;gap:8px;flex-wrap:wrap}
+body.call-open{overflow:hidden}

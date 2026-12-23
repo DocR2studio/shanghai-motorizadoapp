@@ -205,7 +205,7 @@
         '<div class="oc-top">' +
           '<span class="oc-code">' + MA.esc(o.id) + '</span>' +
           (o.isTest ? '<span class="tag-test">Prueba</span>' : '') +
-          '<span class="oc-badge" style="--c:' + info.color + '"><i></i>' + MA.esc(info.label) + '</span>' +
+          '<span class="oc-badge" style="--c:' + info.color + '"><i></i>' + MA.esc(MA.orderStatusLabel(o.status, assigned)) + '</span>' +
           '<span class="oc-time">' + MA.ago(o.createdAt, now) + '</span>' +
         '</div>' +
         '<div class="oc-items">' + MA.esc(items) + '</div>' +

@@ -182,7 +182,7 @@ function sendJson(res, code, obj) {
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 32 * 1024) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > 64 * 1024) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch (e) { reject(new Error('bad_json')); } });
     req.on('error', reject);
   });
@@ -206,7 +206,7 @@ function num(v) { if (v === null || v === undefined || v === '') return null; co
 function cleanText(v, max) { if (typeof v !== 'string' && typeof v !== 'number') return ''; return String(v).replace(/[<>]/g, '').trim().slice(0, max); }
 function cleanName(v, fallback) { const s = cleanText(v, 40); return s || (fallback || ''); }
 function cleanDetail(v, fallback) { if (v === undefined) return fallback || ''; return cleanText(v, 160) || (fallback || ''); }
-function normalizeId(v) { if (typeof v !== 'string') return null; const s = v.trim(); return ID_RE.test(s) ? s : null; }
+function normalizeId(v) { if (typeof v !== 'string') return null; const s = v.trim().replace(/^#+/, ''); return ID_RE.test(s) ? s : null; }
 function slugify(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'rider'; }
 
 function findSession(id) { if (!id) return null; for (const [k, s] of sessions) if (k.toLowerCase() === String(id).toLowerCase()) return s; return null; }
@@ -358,6 +358,50 @@ function orderMessagesList(o) {
   return Array.isArray(o && o.messages) ? o.messages : [];
 }
 
+// ---------- Senalizacion ligera en memoria para llamadas de voz WebRTC ----------
+const orderCalls = new Map(); // orderId -> { seq, state, callId, caller, callerName, startedAt, connectedAt, updatedAt, signals }
+const CALL_RING_TIMEOUT_MS = 60 * 1000;
+const MAX_CALL_SIGNALS = 120;
+
+function getOrderCall(orderId) {
+  let c = orderCalls.get(orderId);
+  const now = Date.now();
+  if (!c) {
+    c = { seq: 0, state: 'idle', callId: null, caller: null, callerName: '', startedAt: null, connectedAt: null, updatedAt: 0, signals: [] };
+    orderCalls.set(orderId, c);
+  } else if (c.state === 'ringing' && c.updatedAt && (now - c.updatedAt) > CALL_RING_TIMEOUT_MS) {
+    c.state = 'idle';
+    c.connectedAt = null;
+  }
+  return c;
+}
+
+function callSummary(orderId) {
+  const c = orderCalls.get(orderId);
+  if (!c) return { state: 'idle', callId: null, caller: null, callerName: '', startedAt: null, seq: 0 };
+  const now = Date.now();
+  if (c.state === 'ringing' && c.updatedAt && (now - c.updatedAt) > CALL_RING_TIMEOUT_MS) {
+    c.state = 'idle';
+    c.connectedAt = null;
+  }
+  return {
+    state: c.state,
+    callId: c.callId,
+    caller: c.caller,
+    callerName: c.callerName || '',
+    startedAt: c.startedAt,
+    connectedAt: c.connectedAt,
+    seq: c.seq,
+  };
+}
+
+function broadcastCallSignal(orderId, payload) {
+  if (subscribers.has(orderId)) {
+    for (const clientRes of subscribers.get(orderId)) sseSend(clientRes, 'call', payload);
+  }
+  for (const res of orderSubs) sseSend(res, 'call', payload);
+}
+
 function publicLiveView(id) {
   const normId = normalizeId(id);
   const o = normId ? findOrder(normId) : null;
@@ -397,6 +441,7 @@ function publicLiveView(id) {
       timestamps,
       messages,
       messageCount: messages.length,
+      activeCall: callSummary(o.id),
       last: formatPublicPoint(rawLast),
       trail: rawTrail.map(formatPublicPoint).filter(Boolean),
       orderDetail: itemsSummary(o.items),
@@ -484,6 +529,7 @@ function orderView(o) {
     timestamps: normalizeTimestamps(o),
     messages: orderMessagesList(o),
     messageCount: orderMessagesList(o).length,
+    activeCall: callSummary(o.id),
     rider: live
       ? { id: live.riderId, name: live.name, plate: riderPlate, phone: riderPhone, gpsActive: riderGpsOn, last: formatPublicPoint(live.last), updatedAt: live.updatedAt }
       : (s ? { name: s.name, plate: riderPlate, phone: riderPhone, status: s.status, last: formatPublicPoint(s.last), updatedAt: s.updatedAt } : null),
@@ -1099,7 +1145,7 @@ async function handleApi(req, res, url, pathname) {
     const removed = [];
     for (const [k, o] of orders) {
       if (o.isTest === true || /^PRUEBA-/i.test(o.id)) {
-        orders.delete(k);
+        orders.delete(k); orderCalls.delete(o.id);
         removed.push(o.id);
       }
     }
@@ -1271,6 +1317,99 @@ async function handleApi(req, res, url, pathname) {
     broadcastOrders();
     broadcastFleet();
     return sendJson(res, 201, { ok: true, orderId: o.id, message: msg, messages: o.messages, serverTime: now });
+  }
+
+  // ---- Senalizacion de llamada de voz WebRTC por pedido: GET / POST /api/orders/:id/call ----
+  const callMatch = pathname.match(/^\/api\/orders\/([^/]+)\/call$/);
+  if (callMatch && req.method === 'GET') {
+    const o = findOrder(normalizeId(decodeURIComponent(callMatch[1])));
+    if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
+    const c = getOrderCall(o.id);
+    const since = Math.max(0, Number(url.searchParams.get('since') || 0) || 0);
+    const forSide = (url.searchParams.get('for') || '').trim().toLowerCase();
+    const signals = c.signals.filter((s) => s.seq > since && (!forSide || s.from !== forSide));
+    return sendJson(res, 200, {
+      ok: true,
+      orderId: o.id,
+      state: c.state,
+      callId: c.callId,
+      caller: c.caller,
+      callerName: c.callerName || '',
+      startedAt: c.startedAt,
+      connectedAt: c.connectedAt,
+      seq: c.seq,
+      signals,
+      serverTime: Date.now(),
+    });
+  }
+  if (callMatch && req.method === 'POST') {
+    const o = findOrder(normalizeId(decodeURIComponent(callMatch[1])));
+    if (!o) return sendJson(res, 404, { ok: false, error: 'Pedido no encontrado' });
+    let b = {}; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const action = String(b.action || '').trim().toLowerCase();
+    if (!['offer', 'answer', 'ice', 'hangup', 'reject'].includes(action)) {
+      return sendJson(res, 400, { ok: false, error: 'Accion de llamada invalida' });
+    }
+    const rider = authRider(req, url, b);
+    let from = b.from === 'rider' ? 'rider' : 'client';
+    let callerName = cleanName(b.callerName, from === 'rider' ? (o.assignedRiderName || o.riderName || 'Motorizado') : (o.customerName || 'Cliente'));
+    if (rider) {
+      from = 'rider';
+      callerName = rider.name;
+    }
+    const c = getOrderCall(o.id);
+    const now = Date.now();
+    if (action === 'offer') {
+      c.callId = cleanText(b.callId, 40) || ('CALL-' + crypto.randomBytes(4).toString('hex'));
+      c.state = 'ringing';
+      c.caller = from;
+      c.callerName = callerName;
+      c.startedAt = now;
+      c.connectedAt = null;
+      // Mantener solo senales recientes si hubo una llamada anterior
+      if (c.signals.length > 20) c.signals = c.signals.slice(-20);
+    } else if (action === 'answer') {
+      if (b.callId) c.callId = cleanText(b.callId, 40);
+      c.state = 'active';
+      c.connectedAt = now;
+    } else if (action === 'hangup' || action === 'reject') {
+      c.state = 'idle';
+      c.connectedAt = null;
+    }
+    c.updatedAt = now;
+    const sig = {
+      seq: ++c.seq,
+      callId: c.callId,
+      action,
+      from,
+      callerName,
+      sdp: b.sdp && typeof b.sdp === 'object' ? b.sdp : null,
+      candidate: b.candidate && typeof b.candidate === 'object' ? b.candidate : null,
+      at: now,
+    };
+    c.signals.push(sig);
+    if (c.signals.length > MAX_CALL_SIGNALS) {
+      c.signals = c.signals.slice(-MAX_CALL_SIGNALS);
+    }
+    broadcastCallSignal(o.id, {
+      ok: true,
+      orderId: o.id,
+      state: c.state,
+      callId: c.callId,
+      caller: c.caller,
+      callerName: c.callerName,
+      seq: c.seq,
+      signal: sig,
+      serverTime: now,
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      orderId: o.id,
+      callId: c.callId,
+      state: c.state,
+      seq: c.seq,
+      serverTime: now,
+    });
   }
 
   // ---- Ver pedido individual: GET /api/orders/:id ----

@@ -2,16 +2,42 @@
 (() => {
   const $ = (s) => document.querySelector(s);
   const STORAGE_KEY = 'motorizadoapp:rider:session:v4';
+  const RTC_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ],
+  };
 
   let session = null; // { token, rider: { id, name, plate, phone } }
   let orders = [];
   let knownPendingIds = null;
   let clockSkew = 0;
-  let chatOpenOrderId = null;
+
+  // Estado de chat (siempre visible en pedido activo, sin perder foco en polls)
   let chatRenderedOrderId = null;
   let chatLastRenderedCount = -1;
-  const chatReadCounts = new Map();
   const seenClientMsgCounts = new Map();
+
+  // Estado de llamada WebRTC in-page
+  let callModalOrderId = null;
+  let callState = 'idle'; // 'idle' | 'calling' | 'incoming' | 'connecting' | 'connected'
+  let callId = null;
+  let callPeerName = '';
+  let callPeerPhone = '';
+  let callOrderId = null;
+  let callConnectedAt = null;
+  let callError = '';
+  let callMuted = false;
+  let callSeq = 0;
+  let callPollTimer = null;
+  let callRingTimer = null;
+  let callClockTimer = null;
+  let pendingOfferSdp = null;
+  let pendingIceQueue = [];
+  let pc = null;
+  let localStream = null;
+
   let stream = null;
   let map = null, marker = null, trailLine = null, trailPts = [];
   let watchId = null, heartbeatTimer = null, wakeLock = null;
@@ -51,6 +77,8 @@
 
   function showLogin(msg) {
     stopGps(false);
+    cleanupCall(false);
+    stopCallPolling();
     if (stream) { stream.close(); stream = null; }
     $('#loginView').hidden = false;
     $('#appView').hidden = true;
@@ -66,6 +94,7 @@
     $('#riderNameTop').textContent = session.rider.name;
     initMap();
     setupNotifBtn();
+    ensureCallModal();
     renderAll();
     connectOrders();
   }
@@ -120,6 +149,7 @@
   $('#btnLogout').addEventListener('click', async () => {
     const tok = session && session.token;
     stopGps(true);
+    cleanupCall(true);
     if (tok) {
       try { await MA.postJson('/api/rider/logout', {}, { Authorization: 'Bearer ' + tok }); } catch (_) {}
     }
@@ -286,7 +316,6 @@
       { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
     );
 
-    // Heartbeat cada 15s para mantener el GPS vivo aunque el motorizado este esperando quieto
     clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
       if (gpsActive && lastFix) sendFix(lastFix);
@@ -316,8 +345,395 @@
   $('#btnStartGps').addEventListener('click', startGps);
   $('#btnStopGps').addEventListener('click', () => {
     stopGps(true);
-    MA.toast('GPS apagado. Activalo nuevamente para aceptar pedidos.');
+    MA.toast('GPS apagado. Activalo nuevamente para aceptar carreras.');
   });
+
+  // ---------- Llamada de voz in-page (WebRTC + respaldo telefonico) ----------
+  function ensureCallModal() {
+    let m = $('#riderCallModal');
+    if (m) return m;
+    m = document.createElement('div');
+    m.id = 'riderCallModal';
+    m.className = 'call-modal';
+    m.hidden = true;
+    m.innerHTML =
+      '<div class="call-backdrop" data-close-call="1"></div>' +
+      '<div class="call-sheet" role="dialog" aria-modal="true" aria-label="Llamada con cliente">' +
+        '<div class="call-head">' +
+          '<div><strong id="rcallTitle">Llamada con cliente</strong><small id="rcallSub">Llamada directa dentro de la app</small></div>' +
+          '<button type="button" class="call-x" data-close-call="1" aria-label="Cerrar"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>' +
+        '</div>' +
+        '<div class="call-body" id="rcallBody"></div>' +
+        '<audio id="riderRemoteAudio" autoplay playsinline></audio>' +
+      '</div>';
+    document.body.appendChild(m);
+    m.addEventListener('click', (e) => {
+      if (e.target.closest('[data-close-call]') && callState === 'idle') closeCallModal();
+      else if (e.target.closest('#btnRcallStart')) startOutgoingCall();
+      else if (e.target.closest('#btnRcallAnswer')) answerIncomingCall();
+      else if (e.target.closest('#btnRcallReject')) rejectIncomingCall();
+      else if (e.target.closest('#btnRcallHangup')) hangupCall();
+      else if (e.target.closest('#btnRcallMute')) toggleMute();
+    });
+    return m;
+  }
+
+  function openCallModal(order) {
+    if (!order) return;
+    ensureCallModal();
+    callModalOrderId = order.id;
+    callOrderId = order.id;
+    callPeerName = order.customerName || 'Cliente';
+    callPeerPhone = order.phone || '';
+    callError = '';
+    const m = $('#riderCallModal');
+    m.hidden = false;
+    document.body.classList.add('call-open');
+    renderCallModal();
+  }
+
+  function closeCallModal() {
+    const m = $('#riderCallModal');
+    if (m) m.hidden = true;
+    document.body.classList.remove('call-open');
+  }
+
+  function startRingingSound() {
+    stopRingingSound();
+    MA.playRingtone();
+    callRingTimer = setInterval(() => {
+      if (callState === 'incoming') MA.playRingtone();
+      else stopRingingSound();
+    }, 2400);
+  }
+
+  function stopRingingSound() {
+    if (callRingTimer) { clearInterval(callRingTimer); callRingTimer = null; }
+  }
+
+  function startCallClock() {
+    if (callClockTimer) clearInterval(callClockTimer);
+    callClockTimer = setInterval(() => {
+      const el = $('#rcallTimer');
+      if (el && callConnectedAt && callState === 'connected') {
+        el.textContent = MA.fmtDuration(Date.now() - callConnectedAt);
+      }
+    }, 1000);
+  }
+
+  function stopCallClock() {
+    if (callClockTimer) { clearInterval(callClockTimer); callClockTimer = null; }
+  }
+
+  function renderCallModal() {
+    const title = $('#rcallTitle');
+    const sub = $('#rcallSub');
+    const body = $('#rcallBody');
+    if (!body) return;
+    if (title) title.textContent = 'Llamar a ' + (callPeerName || 'Cliente');
+    if (sub) sub.textContent = callOrderId ? ('Pedido ' + callOrderId + ' · Voz en vivo') : 'Llamada en vivo';
+
+    const tel = MA.normalizeTelHref(callPeerPhone);
+    const wa = MA.normalizePeruWhatsApp(callPeerPhone);
+    const fallbackHtml = (tel || wa)
+      ? '<div class="call-fallback">' +
+          '<small>Respaldo rapido si no hay microfono:</small>' +
+          '<div class="call-fb-row">' +
+            (tel ? '<a class="btn sm ghost" href="tel:' + MA.esc(tel) + '">' + MA.PHONE_SVG + ' Llamada normal (' + MA.esc(callPeerPhone) + ')</a>' : '') +
+            (wa ? '<a class="btn sm ghost" href="https://wa.me/' + MA.esc(wa) + '" target="_blank" rel="noopener">WhatsApp</a>' : '') +
+          '</div>' +
+        '</div>'
+      : '';
+
+    const errHtml = callError ? '<div class="err show" style="margin-bottom:10px">' + MA.esc(callError) + '</div>' : '';
+
+    if (callState === 'incoming') {
+      body.innerHTML = errHtml +
+        '<div class="call-status-box ringing">' +
+          '<div class="call-pulse">' + MA.PHONE_SVG + '</div>' +
+          '<strong>Llamada entrante de ' + MA.esc(callPeerName || 'Cliente') + '</strong>' +
+          '<span>Contesta para hablar por voz aqui mismo</span>' +
+        '</div>' +
+        '<div class="call-btns">' +
+          '<button type="button" class="btn lg call-answer" id="btnRcallAnswer">' + MA.PHONE_SVG + ' Contestar</button>' +
+          '<button type="button" class="btn lg call-hangup" id="btnRcallReject">' + MA.HANGUP_SVG + ' Rechazar</button>' +
+        '</div>' + fallbackHtml;
+      return;
+    }
+
+    if (callState === 'calling' || callState === 'connecting') {
+      body.innerHTML = errHtml +
+        '<div class="call-status-box ringing">' +
+          '<div class="call-pulse">' + MA.PHONE_SVG + '</div>' +
+          '<strong>' + (callState === 'calling' ? ('Llamando a ' + MA.esc(callPeerName || 'Cliente') + '...') : 'Conectando audio...') + '</strong>' +
+          '<span>Esperando que el cliente conteste en su pantalla</span>' +
+        '</div>' +
+        '<div class="call-btns">' +
+          '<button type="button" class="btn lg call-hangup" id="btnRcallHangup">' + MA.HANGUP_SVG + ' Colgar</button>' +
+        '</div>' + fallbackHtml;
+      return;
+    }
+
+    if (callState === 'connected') {
+      const dur = callConnectedAt ? MA.fmtDuration(Date.now() - callConnectedAt) : '00:00';
+      body.innerHTML = errHtml +
+        '<div class="call-status-box live">' +
+          '<div class="call-pulse live">' + MA.MIC_SVG + '</div>' +
+          '<strong>Conectado con ' + MA.esc(callPeerName || 'Cliente') + '</strong>' +
+          '<span>En llamada · <b id="rcallTimer">' + dur + '</b></span>' +
+        '</div>' +
+        '<div class="call-btns">' +
+          '<button type="button" class="btn lg ' + (callMuted ? 'gold' : 'ghost') + '" id="btnRcallMute">' + (callMuted ? MA.MIC_OFF_SVG + ' Microfono silenciado' : MA.MIC_SVG + ' Silenciar microfono') + '</button>' +
+          '<button type="button" class="btn lg call-hangup" id="btnRcallHangup">' + MA.HANGUP_SVG + ' Colgar</button>' +
+        '</div>';
+      return;
+    }
+
+    body.innerHTML = errHtml +
+      '<div class="call-status-box">' +
+        '<strong>Llamada de voz dentro de la misma pagina</strong>' +
+        '<span>Habla directo con el cliente sin salir del panel ni gastar saldo.</span>' +
+      '</div>' +
+      '<div class="call-btns">' +
+        '<button type="button" class="btn lg primary" id="btnRcallStart">' + MA.PHONE_SVG + ' Llamar por voz aqui</button>' +
+      '</div>' + fallbackHtml;
+  }
+
+  async function postCallSignal(orderId, payload) {
+    return MA.postJson('/api/orders/' + encodeURIComponent(orderId) + '/call', payload, authHeaders());
+  }
+
+  function createPeerConnection(orderId) {
+    const conn = new RTCPeerConnection(RTC_CONFIG);
+    conn.onicecandidate = (e) => {
+      if (e.candidate && orderId) {
+        postCallSignal(orderId, { action: 'ice', from: 'rider', callId, candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }).catch(() => {});
+      }
+    };
+    conn.ontrack = (e) => {
+      const audio = $('#riderRemoteAudio');
+      if (audio && e.streams && e.streams[0]) {
+        audio.srcObject = e.streams[0];
+        audio.play().catch(() => {});
+      }
+    };
+    conn.onconnectionstatechange = () => {
+      if (!pc || pc !== conn) return;
+      if (conn.connectionState === 'connected') {
+        callState = 'connected';
+        if (!callConnectedAt) callConnectedAt = Date.now();
+        stopRingingSound();
+        startCallClock();
+        renderCallModal();
+      } else if (conn.connectionState === 'failed' || conn.connectionState === 'disconnected' || conn.connectionState === 'closed') {
+        if (callState === 'connected' || callState === 'connecting') {
+          MA.toast('Llamada finalizada');
+          cleanupCall(false);
+        }
+      }
+    };
+    return conn;
+  }
+
+  async function getMicStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Tu navegador no permite llamadas de voz aqui. Usa la llamada telefonica normal abajo.');
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
+    } catch (err) {
+      if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        throw new Error('Permiso de microfono denegado. Habilitalo en el navegador o usa la llamada telefonica normal.');
+      }
+      throw new Error('No se pudo acceder al microfono. Verifica tu dispositivo o usa la llamada telefonica normal.');
+    }
+  }
+
+  async function startOutgoingCall() {
+    const active = getActiveOrder();
+    if (!active) return;
+    MA.unlockAudio();
+    callError = '';
+    callOrderId = active.id;
+    callPeerName = active.customerName || 'Cliente';
+    callPeerPhone = active.phone || '';
+    callState = 'calling';
+    callId = 'CALL-' + Math.random().toString(36).slice(2, 10);
+    renderCallModal();
+    adjustCallPolling(1000);
+    try {
+      localStream = await getMicStream();
+      pc = createPeerConnection(callOrderId);
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const res = await postCallSignal(callOrderId, {
+        action: 'offer',
+        from: 'rider',
+        callId,
+        callerName: session.rider.name,
+        sdp: { type: offer.type, sdp: offer.sdp },
+      });
+      if (res && res.seq) callSeq = Math.max(callSeq, res.seq);
+    } catch (err) {
+      callError = err.message || 'No se pudo iniciar la llamada.';
+      cleanupCall(false);
+      renderCallModal();
+    }
+  }
+
+  async function answerIncomingCall() {
+    if (!callOrderId || !pendingOfferSdp) return;
+    MA.unlockAudio();
+    stopRingingSound();
+    callError = '';
+    callState = 'connecting';
+    renderCallModal();
+    adjustCallPolling(1000);
+    try {
+      localStream = await getMicStream();
+      pc = createPeerConnection(callOrderId);
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+      await pc.setRemoteDescription(new RTCSessionDescription(pendingOfferSdp));
+      for (const cand of pendingIceQueue) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_) {}
+      }
+      pendingIceQueue = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      const res = await postCallSignal(callOrderId, {
+        action: 'answer',
+        from: 'rider',
+        callId,
+        callerName: session.rider.name,
+        sdp: { type: answer.type, sdp: answer.sdp },
+      });
+      if (res && res.seq) callSeq = Math.max(callSeq, res.seq);
+      callState = 'connected';
+      callConnectedAt = Date.now();
+      startCallClock();
+      renderCallModal();
+    } catch (err) {
+      callError = err.message || 'No se pudo contestar la llamada.';
+      cleanupCall(true);
+      renderCallModal();
+    }
+  }
+
+  function rejectIncomingCall() {
+    const oid = callOrderId;
+    const cid = callId;
+    cleanupCall(false);
+    closeCallModal();
+    if (oid) postCallSignal(oid, { action: 'reject', from: 'rider', callId: cid }).catch(() => {});
+  }
+
+  function hangupCall() {
+    const oid = callOrderId;
+    const cid = callId;
+    cleanupCall(false);
+    renderCallModal();
+    if (oid) postCallSignal(oid, { action: 'hangup', from: 'rider', callId: cid }).catch(() => {});
+  }
+
+  function toggleMute() {
+    callMuted = !callMuted;
+    if (localStream) localStream.getAudioTracks().forEach((t) => { t.enabled = !callMuted; });
+    renderCallModal();
+  }
+
+  function cleanupCall(notifyServer) {
+    stopRingingSound();
+    stopCallClock();
+    const oid = callOrderId;
+    const cid = callId;
+    const wasBusy = callState !== 'idle';
+    if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+    if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
+    const audio = $('#riderRemoteAudio');
+    if (audio) audio.srcObject = null;
+    callState = 'idle';
+    callConnectedAt = null;
+    callMuted = false;
+    pendingOfferSdp = null;
+    pendingIceQueue = [];
+    if (notifyServer && wasBusy && oid) {
+      postCallSignal(oid, { action: 'hangup', from: 'rider', callId: cid }).catch(() => {});
+    }
+    adjustCallPolling(2000);
+  }
+
+  async function handleIncomingCallSignal(sig, orderId) {
+    if (!sig || sig.from === 'rider') return;
+    if (sig.seq && sig.seq <= callSeq) return;
+    if (sig.seq) callSeq = sig.seq;
+
+    const active = getActiveOrder();
+    if (!active || active.id !== orderId) return;
+
+    if (sig.action === 'offer' && sig.sdp) {
+      if (callState === 'connected' || callState === 'calling') return;
+      callOrderId = active.id;
+      callId = sig.callId || null;
+      callPeerName = sig.callerName || active.customerName || 'Cliente';
+      callPeerPhone = active.phone || '';
+      pendingOfferSdp = sig.sdp;
+      pendingIceQueue = [];
+      callError = '';
+      callState = 'incoming';
+      ensureCallModal();
+      $('#riderCallModal').hidden = false;
+      document.body.classList.add('call-open');
+      renderCallModal();
+      startRingingSound();
+      adjustCallPolling(1000);
+    } else if (sig.action === 'answer' && sig.sdp && pc && callState === 'calling') {
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+        for (const cand of pendingIceQueue) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_) {}
+        }
+        pendingIceQueue = [];
+        callState = 'connected';
+        callConnectedAt = Date.now();
+        startCallClock();
+        renderCallModal();
+      } catch (_) {}
+    } else if (sig.action === 'ice' && sig.candidate) {
+      if (pc && pc.remoteDescription) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(sig.candidate)); } catch (_) {}
+      } else {
+        pendingIceQueue.push(sig.candidate);
+      }
+    } else if (sig.action === 'hangup' || sig.action === 'reject') {
+      if (callState !== 'idle') {
+        MA.toast(sig.action === 'reject' ? 'El cliente rechazo la llamada' : 'El cliente colgo la llamada');
+        cleanupCall(false);
+        renderCallModal();
+      }
+    }
+  }
+
+  async function pollCallSignals() {
+    const active = getActiveOrder();
+    if (!active) return;
+    try {
+      const d = await MA.api('/api/orders/' + encodeURIComponent(active.id) + '/call?since=' + callSeq + '&for=rider');
+      if (d && Array.isArray(d.signals) && d.signals.length) {
+        for (const sig of d.signals) await handleIncomingCallSignal(sig, active.id);
+      }
+    } catch (_) {}
+  }
+
+  function adjustCallPolling(ms) {
+    if (callPollTimer) clearInterval(callPollTimer);
+    if (!session) return;
+    callPollTimer = setInterval(pollCallSignals, ms || 2000);
+  }
+
+  function stopCallPolling() {
+    if (callPollTimer) { clearInterval(callPollTimer); callPollTimer = null; }
+  }
 
   // ---------- Conexion en vivo (SSE + polling 2s) ----------
   function setConn(s) {
@@ -329,6 +745,7 @@
   function connectOrders() {
     if (stream) stream.close();
     knownPendingIds = null;
+    adjustCallPolling(2000);
     stream = MA.liveStream(
       '/api/orders/stream',
       ['orders'],
@@ -343,22 +760,45 @@
         }
         knownPendingIds = new Set(incoming.map((o) => o.id));
         orders = d.orders;
+
         const active = getActiveOrder();
         if (active) {
-          const clientMsgs = (active.messages || []).filter((m) => m.sender === 'client').length;
-          const prevSeen = seenClientMsgCounts.has(active.id) ? seenClientMsgCounts.get(active.id) : clientMsgs;
+          const clientList = (active.messages || []).filter((m) => m.sender === 'client');
+          const clientMsgs = clientList.length;
+          const prevSeen = seenClientMsgCounts.has(active.id) ? seenClientMsgCounts.get(active.id) : 0;
           if (clientMsgs > prevSeen) {
+            const lastMsg = clientList[clientList.length - 1];
             MA.playChatSound();
-            if (chatOpenOrderId !== active.id) MA.toast('Nuevo mensaje del cliente en ' + active.id);
+            MA.toast('Mensaje de ' + (active.customerName || 'Cliente') + ': ' + (lastMsg ? lastMsg.text.slice(0, 60) : ''));
+            const cbox = $('#riderChatBox');
+            if (cbox) {
+              cbox.classList.remove('chat-flash');
+              void cbox.offsetWidth;
+              cbox.classList.add('chat-flash');
+            }
           }
           seenClientMsgCounts.set(active.id, clientMsgs);
-          if (chatOpenOrderId === active.id) chatReadCounts.set(active.id, clientMsgs);
+
+          // Si el servidor reporta una llamada entrante sonando, disparar poll inmediato
+          if (active.activeCall && active.activeCall.state === 'ringing' && active.activeCall.caller === 'client' && callState === 'idle') {
+            pollCallSignals();
+          }
+        } else if (callState !== 'idle') {
+          cleanupCall(false);
+          closeCallModal();
         }
         renderAll();
       },
       setConn,
       () => MA.api('/api/orders'),
-      2000
+      2000,
+      {
+        call: (payload) => {
+          if (payload && payload.orderId && payload.signal) {
+            handleIncomingCallSignal(payload.signal, payload.orderId);
+          }
+        },
+      }
     );
   }
 
@@ -392,9 +832,10 @@
     updateMapMarker();
   }
 
+  // Tarjeta de chat SIEMPRE VISIBLE debajo del pedido activo (sin perder foco del teclado en polls cada 2s)
   function renderRiderChat(o) {
     const cbox = $('#riderChatBox');
-    if (!o || chatOpenOrderId !== o.id) {
+    if (!o) {
       cbox.hidden = true;
       if (chatRenderedOrderId !== null) {
         cbox.innerHTML = '';
@@ -405,24 +846,40 @@
     }
     cbox.hidden = false;
     const msgs = Array.isArray(o.messages) ? o.messages : [];
-    const clientMsgs = msgs.filter((m) => m.sender === 'client').length;
-    chatReadCounts.set(o.id, clientMsgs);
+    const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
 
     if (chatRenderedOrderId !== o.id) {
       chatRenderedOrderId = o.id;
       chatLastRenderedCount = -1;
       cbox.innerHTML =
-        '<div class="chat-panel">' +
+        '<div class="chat-panel chat-always-open">' +
           '<div class="chat-head">' +
-            '<strong>' + MA.CHAT_SVG + ' Chat con ' + MA.esc(o.customerName || 'Cliente') + ' · ' + MA.esc(o.id) + '</strong>' +
-            '<button class="btn sm ghost" type="button" id="btnCloseRiderChat">Ocultar</button>' +
+            '<strong>' + MA.CHAT_SVG + ' Chat con cliente · ' + MA.esc(o.customerName || 'Cliente') + ' (' + MA.esc(o.id) + ')</strong>' +
+            '<span class="chat-live-pill" id="riderChatCountPill">0 mensajes</span>' +
           '</div>' +
+          '<div class="chat-preview" id="riderChatPreview" hidden></div>' +
           '<div class="chat-msgs" id="riderChatMsgs"></div>' +
           '<form class="chat-form" id="riderChatForm" autocomplete="off">' +
-            '<input id="riderChatInput" placeholder="Escribe al cliente..." maxlength="400" required>' +
+            '<input id="riderChatInput" placeholder="Escribe un mensaje al cliente..." maxlength="400" required>' +
             '<button class="btn sm primary" type="submit" id="btnSendRiderChat">Enviar</button>' +
           '</form>' +
         '</div>';
+    }
+
+    const pill = $('#riderChatCountPill');
+    if (pill) {
+      pill.textContent = msgs.length + (msgs.length === 1 ? ' mensaje' : ' mensajes');
+      pill.classList.toggle('has-msg', msgs.length > 0);
+    }
+
+    const prevEl = $('#riderChatPreview');
+    if (prevEl) {
+      if (lastMsg && lastMsg.sender === 'client') {
+        prevEl.hidden = false;
+        prevEl.innerHTML = '<strong>Ultimo del cliente (' + MA.esc(MA.fmtTime(lastMsg.at)) + '):</strong> ' + MA.esc(lastMsg.text);
+      } else {
+        prevEl.hidden = true;
+      }
     }
 
     if (chatLastRenderedCount !== msgs.length) {
@@ -436,7 +893,7 @@
                 '<div class="cb-txt">' + MA.esc(m.text) + '</div>' +
               '</div>'
             ).join('')
-          : '<div class="chat-empty">Aun no hay mensajes. Escribe al cliente si necesitas coordinar la entrega.</div>';
+          : '<div class="chat-empty">Aun no hay mensajes. Cuando el cliente escriba, aparecera aqui al instante con sonido.</div>';
         listEl.scrollTop = listEl.scrollHeight;
       }
     }
@@ -450,27 +907,23 @@
 
     const now = Date.now() + clockSkew;
     const stInfo = MA.st(o.status);
+    const statusText = MA.orderStatusLabel(o.status, session.rider.name);
     const stepDef = MA.STEPS.find((s) => s.key === o.status);
     const nextStep = stepDef && stepDef.nextKey ? MA.STEPS.find((s) => s.key === stepDef.nextKey) : null;
     const ready = gpsActive && !!lastFix;
     const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ') || 'Pedido sin detalle';
 
-    const msgs = Array.isArray(o.messages) ? o.messages : [];
-    const clientMsgs = msgs.filter((m) => m.sender === 'client').length;
-    const readCnt = chatReadCounts.get(o.id) || 0;
-    const unread = chatOpenOrderId === o.id ? 0 : Math.max(0, clientMsgs - readCnt);
-    const chatOpen = chatOpenOrderId === o.id;
-
     const lightText = nextStep && (nextStep.key === 'en_route' || nextStep.key === 'arrived');
     const btnHtml = nextStep
       ? '<button class="btn lg step-btn' + (lightText ? ' light-text' : '') + '" style="--sc:' + nextStep.color + '" data-next="' + MA.esc(o.id) + '" data-status="' + nextStep.key + '"' + (ready ? '' : ' disabled') + '>' +
           MA.esc(ready ? stepDef.nextBtn : 'Activa tu GPS para continuar') +
-        '</button>'
+        '</button>' +
+        (stepDef.nextHint && ready ? '<div class="step-hint">' + MA.esc(stepDef.nextHint) + '</div>' : '')
       : '';
-    const chatBtnHtml =
-      '<button class="btn lg ' + (chatOpen ? 'gold' : 'ghost') + ' chat-toggle-btn" type="button" data-toggle-chat="' + MA.esc(o.id) + '">' +
-        MA.CHAT_SVG + (chatOpen ? ' Ocultar chat' : ' Chat con cliente') +
-        (unread > 0 ? '<span class="chat-badge">' + unread + '</span>' : (msgs.length > 0 ? '<span class="chat-count">' + msgs.length + '</span>' : '')) +
+
+    const callBtnHtml =
+      '<button class="btn lg gold" type="button" data-open-call="' + MA.esc(o.id) + '">' +
+        MA.PHONE_SVG + ' Llamar cliente' +
       '</button>';
 
     box.innerHTML =
@@ -479,19 +932,19 @@
         '<div class="oc-top">' +
           '<span class="oc-code">' + MA.esc(o.id) + '</span>' +
           (o.isTest ? '<span class="tag-test">Prueba</span>' : '') +
-          '<span class="oc-badge" style="--c:' + stInfo.color + '"><i></i>' + MA.esc(stInfo.label) + '</span>' +
+          '<span class="oc-badge" style="--c:' + stInfo.color + '"><i></i>' + MA.esc(statusText) + '</span>' +
           '<span class="oc-time">' + MA.ago(o.createdAt, now) + '</span>' +
         '</div>' +
         '<div class="oc-items">' + MA.esc(items) + '</div>' +
         '<div class="oc-meta">' +
           (o.address ? '<span class="addr">' + MA.esc(o.address) + '</span>' : '') +
           '<span>' + MA.esc([o.customerName || 'Cliente', o.total != null ? MA.money(o.total) : '', o.payment].filter(Boolean).join(' · ')) + '</span>' +
-          (o.phone ? '<a href="tel:' + MA.esc(o.phone) + '">Llamar: ' + MA.esc(o.phone) + '</a>' : '') +
+          (o.phone ? '<span>Tel: ' + MA.esc(o.phone) + '</span>' : '') +
           (o.notes ? '<span>Nota: ' + MA.esc(o.notes) + '</span>' : '') +
         '</div>' +
         MA.renderTimers(o.timestamps, o.status, now) +
         MA.renderTimeline(o.timestamps, o.status) +
-        '<div class="oc-actions">' + btnHtml + chatBtnHtml + '</div>' +
+        '<div class="oc-actions oc-actions-stack">' + btnHtml + callBtnHtml + '</div>' +
       '</article>';
     renderRiderChat(o);
   }
@@ -511,7 +964,7 @@
 
     list.innerHTML = pending.map((o) => {
       const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ') || 'Pedido sin detalle';
-      let btnText = 'Aceptar pedido';
+      let btnText = 'Aceptar carrera';
       let btnClass = 'btn lg primary';
       let disabled = '';
       if (!ready) {
@@ -526,7 +979,7 @@
         '<div class="oc-top">' +
           '<span class="oc-code">' + MA.esc(o.id) + '</span>' +
           (o.isTest ? '<span class="tag-test">Prueba</span>' : '') +
-          '<span class="oc-badge" style="--c:#d9a93a"><i></i>Pendiente</span>' +
+          '<span class="oc-badge" style="--c:#d9a93a"><i></i>Cocinando · Esperando motorizado</span>' +
           '<span class="oc-time">' + MA.ago(o.createdAt) + '</span>' +
         '</div>' +
         '<div class="oc-items">' + MA.esc(items) + '</div>' +
@@ -560,7 +1013,7 @@
     if (!btn) return;
     MA.unlockAudio();
     if (!gpsActive || !lastFix) {
-      MA.toast('Primero activa tu GPS en vivo para aceptar pedidos.');
+      MA.toast('Primero activa tu GPS en vivo para aceptar carreras.');
       $('#gpsGate').scrollIntoView({ behavior: 'smooth', block: 'center' });
       startGps();
       return;
@@ -570,26 +1023,21 @@
     try {
       await MA.postJson('/api/orders/' + encodeURIComponent(id) + '/claim', {}, authHeaders());
       $('#pushBanner').classList.remove('show');
-      MA.toast('Pedido ' + id + ' aceptado.');
+      MA.toast('Carrera aceptada (' + id + '). Marca Recogido — Llevando al salir de cocina.');
       if (stream) stream.refresh();
     } catch (err) {
       if (err.status === 401) { clearSession(); showLogin('Tu sesion expiro. Vuelve a iniciar sesion.'); return; }
-      MA.toast(err.message || 'No se pudo aceptar el pedido');
+      MA.toast(err.message || 'No se pudo aceptar la carrera');
       btn.disabled = false;
     }
   });
 
   $('#activeOrderBox').addEventListener('click', async (e) => {
-    const chatBtn = e.target.closest('button[data-toggle-chat]');
-    if (chatBtn) {
+    const callBtn = e.target.closest('button[data-open-call]');
+    if (callBtn) {
       MA.unlockAudio();
-      const id = chatBtn.dataset.toggleChat;
-      chatOpenOrderId = chatOpenOrderId === id ? null : id;
-      renderActiveOrder();
-      if (chatOpenOrderId === id) {
-        const inp = $('#riderChatInput');
-        if (inp) inp.focus();
-      }
+      const active = getActiveOrder();
+      if (active) openCallModal(active);
       return;
     }
     const btn = e.target.closest('button[data-next]');
@@ -606,12 +1054,38 @@
     try {
       await MA.postJson('/api/orders/' + encodeURIComponent(id) + '/status', { status: nextStatus }, authHeaders());
       const lbl = MA.st(nextStatus).label;
-      MA.toast(nextStatus === 'completed' ? 'Pedido ' + id + ' finalizado. Quedas disponible.' : 'Estado actualizado: ' + lbl);
+      MA.toast(nextStatus === 'completed' ? 'Pedido ' + id + ' entregado y cancelado. Quedas disponible.' : 'Estado actualizado: ' + lbl);
       if (stream) stream.refresh();
     } catch (err) {
       if (err.status === 401) { clearSession(); showLogin('Tu sesion expiro. Vuelve a iniciar sesion.'); return; }
       MA.toast(err.message || 'No se pudo actualizar el estado');
       btn.disabled = false;
+    }
+  });
+
+  $('#riderChatBox').addEventListener('submit', async (e) => {
+    const form = e.target.closest('#riderChatForm');
+    const active = getActiveOrder();
+    if (!form || !active) return;
+    e.preventDefault();
+    const inp = $('#riderChatInput');
+    const btn = $('#btnSendRiderChat');
+    const text = (inp && inp.value || '').trim();
+    if (!text) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await MA.postJson('/api/orders/' + encodeURIComponent(active.id) + '/messages', { text }, authHeaders());
+      if (inp) inp.value = '';
+      if (res && Array.isArray(res.messages)) {
+        active.messages = res.messages;
+        renderRiderChat(active);
+      }
+      if (stream) stream.refresh();
+    } catch (err) {
+      MA.toast(err.message || 'No se pudo enviar el mensaje');
+    } finally {
+      if (btn) btn.disabled = false;
+      if (inp) inp.focus();
     }
   });
 
@@ -631,39 +1105,6 @@
     }
     showLogin('');
   }
-
-  $('#riderChatBox').addEventListener('click', (e) => {
-    if (e.target.closest('#btnCloseRiderChat')) {
-      chatOpenOrderId = null;
-      renderActiveOrder();
-    }
-  });
-
-  $('#riderChatBox').addEventListener('submit', async (e) => {
-    const form = e.target.closest('#riderChatForm');
-    if (!form || !chatOpenOrderId) return;
-    e.preventDefault();
-    const inp = $('#riderChatInput');
-    const btn = $('#btnSendRiderChat');
-    const text = (inp && inp.value || '').trim();
-    if (!text) return;
-    if (btn) btn.disabled = true;
-    try {
-      const res = await MA.postJson('/api/orders/' + encodeURIComponent(chatOpenOrderId) + '/messages', { text }, authHeaders());
-      if (inp) inp.value = '';
-      const active = getActiveOrder();
-      if (active && res && Array.isArray(res.messages)) {
-        active.messages = res.messages;
-        renderRiderChat(active);
-      }
-      if (stream) stream.refresh();
-    } catch (err) {
-      MA.toast(err.message || 'No se pudo enviar el mensaje');
-    } finally {
-      if (btn) btn.disabled = false;
-      if (inp) inp.focus();
-    }
-  });
 
   setInterval(() => { if (session) MA.tickTimers(document, clockSkew); }, 1000);
   setInterval(() => { if (session && gpsActive && lastSentAt) renderGpsUi(); }, 5000);
