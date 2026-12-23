@@ -186,3 +186,48 @@ input::placeholder{color:#6d655c}
   .sup-side{flex:0 0 430px;border-left:1px solid var(--line);display:block!important}
   .sup-tab[data-tab="map"]{display:none}
 }
+
+/* Cronometros por etapa + Total */
+.timers-box{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;margin-top:10px;padding:7px;border-radius:12px;background:#12100f;border:1px solid #2b2621}
+.tm-cell{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:6px 4px;border-radius:9px;background:#181614;border:1px solid #26221e;text-align:center}
+.tm-lbl{font-size:9.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:var(--muted);line-height:1.1}
+.tm-val{font-size:13.5px;font-weight:800;font-variant-numeric:tabular-nums;color:#6c645a;letter-spacing:.3px}
+.tm-cell.idle{opacity:.58}
+.tm-cell.running{background:rgba(217,169,58,.13);border-color:rgba(217,169,58,.55)}
+.tm-cell.running .tm-lbl{color:var(--gold-l)}
+.tm-cell.running .tm-val{color:#fff}
+.tm-cell.done{background:rgba(34,197,94,.09);border-color:rgba(34,197,94,.32)}
+.tm-cell.done .tm-val{color:#86efac}
+.tm-cell.tm-total{background:rgba(217,169,58,.1);border-color:rgba(217,169,58,.42)}
+.tm-cell.tm-total .tm-lbl{color:var(--gold)}
+.tm-cell.tm-total .tm-val{color:var(--gold-l)}
+@media(max-width:460px){.timers-box{grid-template-columns:repeat(3,1fr)}.tm-cell.tm-total{grid-column:span 2}}
+
+/* Chat Motorizado <-> Cliente */
+.chat-toggle-btn{position:relative}
+.chat-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:#ef4444;color:#fff;font-size:11px;font-weight:800;margin-left:4px}
+.chat-count{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:rgba(217,169,58,.22);color:var(--gold-l);font-size:11px;font-weight:700;margin-left:4px}
+.chat-panel{margin:10px 0 14px;border-radius:16px;background:#161412;border:1.5px solid var(--gold-d);overflow:hidden;box-shadow:0 10px 26px rgba(0,0,0,.4)}
+.chat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:#1e1b18;border-bottom:1px solid var(--line)}
+.chat-head strong{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;color:var(--gold-l)}
+.chat-msgs{max-height:240px;overflow-y:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:#12100f}
+.chat-empty{font-size:12.5px;color:var(--muted);text-align:center;padding:14px 8px}
+.chat-bubble{max-width:86%;padding:8px 11px;border-radius:12px;font-size:13.5px;line-height:1.35;word-break:break-word}
+.chat-bubble.me{align-self:flex-end;background:rgba(217,169,58,.2);border:1px solid rgba(217,169,58,.45);color:#fff}
+.chat-bubble.them{align-self:flex-start;background:#201d1a;border:1px solid #35302a;color:#f3ece1}
+.cb-meta{font-size:10.5px;color:var(--muted);margin-bottom:2px;font-weight:600}
+.cb-txt{color:inherit}
+.chat-form{display:flex;gap:8px;padding:9px 10px;background:#1b1815;border-top:1px solid var(--line)}
+.chat-form input{flex:1;min-width:0;padding:10px 12px;border-radius:10px;border:1px solid #38322c;background:#12100f;color:#fff;font-size:14px;outline:none}
+.chat-form input:focus{border-color:var(--gold)}
+
+/* Supervisor: Chat de auditoria + Edicion de motorizado */
+.sup-chat-log{margin-top:10px;padding:10px;border-radius:12px;background:#12100f;border:1px solid #2e2924;display:flex;flex-direction:column;gap:6px}
+.sup-chat-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:var(--gold);margin-bottom:2px}
+.sup-chat-row{padding:7px 9px;border-radius:9px;background:#1a1815;border-left:3px solid #6b7280;font-size:12.5px}
+.sup-chat-row.from-rider{border-left-color:#3b82f6}
+.sup-chat-row.from-client{border-left-color:#d9a93a}
+.scr-who{font-weight:700;color:#fff;font-size:11.5px;margin-right:8px}
+.scr-time{font-size:10.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.scr-txt{margin-top:2px;color:#e7dfd4;word-break:break-word}
+.rider-edit-form{margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}

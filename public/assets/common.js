@@ -212,10 +212,110 @@
     }).join('') + '</div>';
   }
 
+
+  const CHAT_SVG = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11a8.5 8.5 0 0 1-8.5 8.5H4l-2 2V11a8.5 8.5 0 1 1 19 0Z"/><path d="M8 10h8M8 14h5"/></svg>';
+
+  function playChatSound() {
+    try {
+      unlockAudio();
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(784, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    } catch (_) {}
+    try { if (navigator.vibrate) navigator.vibrate([80]); } catch (_) {}
+  }
+
+  function patchJson(url, body, headers) {
+    return api(url, {
+      method: 'PATCH',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {}),
+      body: JSON.stringify(body || {}),
+    });
+  }
+
+  function fmtDuration(ms) {
+    if (ms === null || ms === undefined || !isFinite(ms) || ms < 0) return '00:00';
+    const totalSec = Math.floor(ms / 1000);
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? (h + ':' + pad(m) + ':' + pad(s)) : (pad(m) + ':' + pad(s));
+  }
+
+  function computeStageTimers(timestamps, status, nowMs) {
+    const ts = timestamps || {};
+    const now = nowMs || Date.now();
+    const createdAt = ts.createdAt ? Number(ts.createdAt) : null;
+    const acceptedAt = ts.acceptedAt ? Number(ts.acceptedAt) : null;
+    const enRouteAt = ts.enRouteAt ? Number(ts.enRouteAt) : null;
+    const arrivedAt = ts.arrivedAt ? Number(ts.arrivedAt) : null;
+    const completedAt = ts.completedAt ? Number(ts.completedAt) : null;
+    const isFinished = status === 'completed' || status === 'cancelado';
+
+    function stage(key, label, start, end, activeStatus) {
+      if (!start) return { key, label, state: 'idle', start: null, end: null, ms: 0 };
+      if (end) return { key, label, state: 'done', start, end, ms: Math.max(0, end - start) };
+      if (status === activeStatus && !isFinished) return { key, label, state: 'running', start, end: null, ms: Math.max(0, now - start) };
+      if (isFinished && completedAt) return { key, label, state: 'done', start, end: completedAt, ms: Math.max(0, completedAt - start) };
+      return { key, label, state: 'running', start, end: null, ms: Math.max(0, now - start) };
+    }
+
+    const stages = [
+      stage('elaborando', 'Elaborando', createdAt, acceptedAt, 'pendiente'),
+      stage('recibido',   'Recibido',   acceptedAt, enRouteAt, 'accepted'),
+      stage('llevando',   'Llevando',   enRouteAt,  arrivedAt, 'en_route'),
+      stage('espera',     'En espera',  arrivedAt,  completedAt, 'arrived'),
+    ];
+    const total = createdAt
+      ? (completedAt
+          ? { key: 'total', label: 'Total', state: 'done', start: createdAt, end: completedAt, ms: Math.max(0, completedAt - createdAt) }
+          : { key: 'total', label: 'Total', state: isFinished ? 'done' : 'running', start: createdAt, end: null, ms: Math.max(0, now - createdAt) })
+      : { key: 'total', label: 'Total', state: 'idle', start: null, end: null, ms: 0 };
+
+    return { stages, total };
+  }
+
+  function renderTimers(timestamps, status, nowMs) {
+    const t = computeStageTimers(timestamps, status, nowMs);
+    const cell = (item, extraCls) =>
+      '<div class="tm-cell ' + item.state + (extraCls ? ' ' + extraCls : '') + '">' +
+        '<span class="tm-lbl">' + esc(item.label) + '</span>' +
+        '<span class="tm-val" data-tm-state="' + item.state + '" data-tm-start="' + (item.start || '') + '" data-tm-end="' + (item.end || '') + '">' +
+          (item.state === 'idle' ? '00:00' : fmtDuration(item.ms)) +
+        '</span>' +
+      '</div>';
+    return '<div class="timers-box">' +
+      t.stages.map((s) => cell(s, '')).join('') +
+      cell(t.total, 'tm-total') +
+    '</div>';
+  }
+
+  function tickTimers(root, clockSkewMs) {
+    const now = Date.now() + (clockSkewMs || 0);
+    const nodes = (root || document).querySelectorAll('.tm-val[data-tm-state="running"]');
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      const start = Number(el.getAttribute('data-tm-start'));
+      if (start) el.textContent = fmtDuration(Math.max(0, now - start));
+    }
+  }
+
   window.MA = {
-    STORE, RIDER_STATE, ORDER_STATUS, STEPS, MOTO_SVG, STORE_SVG,
+    STORE, RIDER_STATE, ORDER_STATUS, STEPS, MOTO_SVG, STORE_SVG, CHAT_SVG,
     st, riderSt, esc, kmh, ago, fmtTime, money, toast, copyText,
-    unlockAudio, playAlertSound, makeMap, storeMarker, motoIcon, glide,
-    api, postJson, liveStream, renderTimeline,
+    unlockAudio, playAlertSound, playChatSound, makeMap, storeMarker, motoIcon, glide,
+    api, postJson, patchJson, liveStream, renderTimeline,
+    fmtDuration, computeStageTimers, renderTimers, tickTimers,
   };
 })();

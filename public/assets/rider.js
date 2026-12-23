@@ -6,6 +6,12 @@
   let session = null; // { token, rider: { id, name, plate, phone } }
   let orders = [];
   let knownPendingIds = null;
+  let clockSkew = 0;
+  let chatOpenOrderId = null;
+  let chatRenderedOrderId = null;
+  let chatLastRenderedCount = -1;
+  const chatReadCounts = new Map();
+  const seenClientMsgCounts = new Map();
   let stream = null;
   let map = null, marker = null, trailLine = null, trailPts = [];
   let watchId = null, heartbeatTimer = null, wakeLock = null;
@@ -328,6 +334,7 @@
       ['orders'],
       (d) => {
         if (!d || !Array.isArray(d.orders)) return;
+        if (d.serverTime) clockSkew = d.serverTime - Date.now();
         const incoming = d.orders.filter((o) => o.status === 'pendiente');
         if (knownPendingIds !== null) {
           for (const o of incoming) {
@@ -336,6 +343,17 @@
         }
         knownPendingIds = new Set(incoming.map((o) => o.id));
         orders = d.orders;
+        const active = getActiveOrder();
+        if (active) {
+          const clientMsgs = (active.messages || []).filter((m) => m.sender === 'client').length;
+          const prevSeen = seenClientMsgCounts.has(active.id) ? seenClientMsgCounts.get(active.id) : clientMsgs;
+          if (clientMsgs > prevSeen) {
+            MA.playChatSound();
+            if (chatOpenOrderId !== active.id) MA.toast('Nuevo mensaje del cliente en ' + active.id);
+          }
+          seenClientMsgCounts.set(active.id, clientMsgs);
+          if (chatOpenOrderId === active.id) chatReadCounts.set(active.id, clientMsgs);
+        }
         renderAll();
       },
       setConn,
@@ -374,17 +392,74 @@
     updateMapMarker();
   }
 
+  function renderRiderChat(o) {
+    const cbox = $('#riderChatBox');
+    if (!o || chatOpenOrderId !== o.id) {
+      cbox.hidden = true;
+      if (chatRenderedOrderId !== null) {
+        cbox.innerHTML = '';
+        chatRenderedOrderId = null;
+        chatLastRenderedCount = -1;
+      }
+      return;
+    }
+    cbox.hidden = false;
+    const msgs = Array.isArray(o.messages) ? o.messages : [];
+    const clientMsgs = msgs.filter((m) => m.sender === 'client').length;
+    chatReadCounts.set(o.id, clientMsgs);
+
+    if (chatRenderedOrderId !== o.id) {
+      chatRenderedOrderId = o.id;
+      chatLastRenderedCount = -1;
+      cbox.innerHTML =
+        '<div class="chat-panel">' +
+          '<div class="chat-head">' +
+            '<strong>' + MA.CHAT_SVG + ' Chat con ' + MA.esc(o.customerName || 'Cliente') + ' · ' + MA.esc(o.id) + '</strong>' +
+            '<button class="btn sm ghost" type="button" id="btnCloseRiderChat">Ocultar</button>' +
+          '</div>' +
+          '<div class="chat-msgs" id="riderChatMsgs"></div>' +
+          '<form class="chat-form" id="riderChatForm" autocomplete="off">' +
+            '<input id="riderChatInput" placeholder="Escribe al cliente..." maxlength="400" required>' +
+            '<button class="btn sm primary" type="submit" id="btnSendRiderChat">Enviar</button>' +
+          '</form>' +
+        '</div>';
+    }
+
+    if (chatLastRenderedCount !== msgs.length) {
+      chatLastRenderedCount = msgs.length;
+      const listEl = $('#riderChatMsgs');
+      if (listEl) {
+        listEl.innerHTML = msgs.length
+          ? msgs.map((m) =>
+              '<div class="chat-bubble ' + (m.sender === 'rider' ? 'me' : 'them') + '">' +
+                '<div class="cb-meta">' + MA.esc(m.senderName || (m.sender === 'rider' ? 'Tu' : 'Cliente')) + ' · ' + MA.esc(MA.fmtTime(m.at)) + '</div>' +
+                '<div class="cb-txt">' + MA.esc(m.text) + '</div>' +
+              '</div>'
+            ).join('')
+          : '<div class="chat-empty">Aun no hay mensajes. Escribe al cliente si necesitas coordinar la entrega.</div>';
+        listEl.scrollTop = listEl.scrollHeight;
+      }
+    }
+  }
+
   function renderActiveOrder() {
     const box = $('#activeOrderBox');
     const o = getActiveOrder();
-    if (!o) { box.hidden = true; box.innerHTML = ''; return; }
+    if (!o) { box.hidden = true; box.innerHTML = ''; renderRiderChat(null); return; }
     box.hidden = false;
 
+    const now = Date.now() + clockSkew;
     const stInfo = MA.st(o.status);
     const stepDef = MA.STEPS.find((s) => s.key === o.status);
     const nextStep = stepDef && stepDef.nextKey ? MA.STEPS.find((s) => s.key === stepDef.nextKey) : null;
     const ready = gpsActive && !!lastFix;
     const items = (o.items || []).map((i) => (i.qty > 1 ? i.qty + ' ' : '') + i.name).join(', ') || 'Pedido sin detalle';
+
+    const msgs = Array.isArray(o.messages) ? o.messages : [];
+    const clientMsgs = msgs.filter((m) => m.sender === 'client').length;
+    const readCnt = chatReadCounts.get(o.id) || 0;
+    const unread = chatOpenOrderId === o.id ? 0 : Math.max(0, clientMsgs - readCnt);
+    const chatOpen = chatOpenOrderId === o.id;
 
     const lightText = nextStep && (nextStep.key === 'en_route' || nextStep.key === 'arrived');
     const btnHtml = nextStep
@@ -392,6 +467,11 @@
           MA.esc(ready ? stepDef.nextBtn : 'Activa tu GPS para continuar') +
         '</button>'
       : '';
+    const chatBtnHtml =
+      '<button class="btn lg ' + (chatOpen ? 'gold' : 'ghost') + ' chat-toggle-btn" type="button" data-toggle-chat="' + MA.esc(o.id) + '">' +
+        MA.CHAT_SVG + (chatOpen ? ' Ocultar chat' : ' Chat con cliente') +
+        (unread > 0 ? '<span class="chat-badge">' + unread + '</span>' : (msgs.length > 0 ? '<span class="chat-count">' + msgs.length + '</span>' : '')) +
+      '</button>';
 
     box.innerHTML =
       '<div class="sec-head"><h2><svg class="ic" viewBox="0 0 24 24"><path d="M5 12h14M13 5l7 7-7 7"/></svg>Pedido en curso</h2></div>' +
@@ -400,7 +480,7 @@
           '<span class="oc-code">' + MA.esc(o.id) + '</span>' +
           (o.isTest ? '<span class="tag-test">Prueba</span>' : '') +
           '<span class="oc-badge" style="--c:' + stInfo.color + '"><i></i>' + MA.esc(stInfo.label) + '</span>' +
-          '<span class="oc-time">' + MA.ago(o.createdAt) + '</span>' +
+          '<span class="oc-time">' + MA.ago(o.createdAt, now) + '</span>' +
         '</div>' +
         '<div class="oc-items">' + MA.esc(items) + '</div>' +
         '<div class="oc-meta">' +
@@ -409,9 +489,11 @@
           (o.phone ? '<a href="tel:' + MA.esc(o.phone) + '">Llamar: ' + MA.esc(o.phone) + '</a>' : '') +
           (o.notes ? '<span>Nota: ' + MA.esc(o.notes) + '</span>' : '') +
         '</div>' +
+        MA.renderTimers(o.timestamps, o.status, now) +
         MA.renderTimeline(o.timestamps, o.status) +
-        '<div class="oc-actions">' + btnHtml + '</div>' +
+        '<div class="oc-actions">' + btnHtml + chatBtnHtml + '</div>' +
       '</article>';
+    renderRiderChat(o);
   }
 
   function renderIncomingOrders() {
@@ -454,6 +536,7 @@
           (o.phone ? '<span>Tel: ' + MA.esc(o.phone) + '</span>' : '') +
           (o.notes ? '<span>Nota: ' + MA.esc(o.notes) + '</span>' : '') +
         '</div>' +
+        MA.renderTimers(o.timestamps, o.status, Date.now() + clockSkew) +
         '<div class="oc-actions">' +
           '<button class="' + btnClass + '" data-claim="' + MA.esc(o.id) + '"' + disabled + '>' +
             '<svg class="ic" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>' +
@@ -497,6 +580,18 @@
   });
 
   $('#activeOrderBox').addEventListener('click', async (e) => {
+    const chatBtn = e.target.closest('button[data-toggle-chat]');
+    if (chatBtn) {
+      MA.unlockAudio();
+      const id = chatBtn.dataset.toggleChat;
+      chatOpenOrderId = chatOpenOrderId === id ? null : id;
+      renderActiveOrder();
+      if (chatOpenOrderId === id) {
+        const inp = $('#riderChatInput');
+        if (inp) inp.focus();
+      }
+      return;
+    }
     const btn = e.target.closest('button[data-next]');
     if (!btn) return;
     MA.unlockAudio();
@@ -537,6 +632,40 @@
     showLogin('');
   }
 
+  $('#riderChatBox').addEventListener('click', (e) => {
+    if (e.target.closest('#btnCloseRiderChat')) {
+      chatOpenOrderId = null;
+      renderActiveOrder();
+    }
+  });
+
+  $('#riderChatBox').addEventListener('submit', async (e) => {
+    const form = e.target.closest('#riderChatForm');
+    if (!form || !chatOpenOrderId) return;
+    e.preventDefault();
+    const inp = $('#riderChatInput');
+    const btn = $('#btnSendRiderChat');
+    const text = (inp && inp.value || '').trim();
+    if (!text) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await MA.postJson('/api/orders/' + encodeURIComponent(chatOpenOrderId) + '/messages', { text }, authHeaders());
+      if (inp) inp.value = '';
+      const active = getActiveOrder();
+      if (active && res && Array.isArray(res.messages)) {
+        active.messages = res.messages;
+        renderRiderChat(active);
+      }
+      if (stream) stream.refresh();
+    } catch (err) {
+      MA.toast(err.message || 'No se pudo enviar el mensaje');
+    } finally {
+      if (btn) btn.disabled = false;
+      if (inp) inp.focus();
+    }
+  });
+
+  setInterval(() => { if (session) MA.tickTimers(document, clockSkew); }, 1000);
   setInterval(() => { if (session && gpsActive && lastSentAt) renderGpsUi(); }, 5000);
   window.addEventListener('pagehide', () => releaseWake());
   if (window.L) boot(); else window.addEventListener('load', boot);

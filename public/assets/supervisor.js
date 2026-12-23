@@ -12,6 +12,8 @@
   let clockSkew = 0;
   const markers = new Map();
   const trails = new Map();
+  const openChats = new Set();
+  let editingRiderId = null;
 
   function supHeaders() {
     return { 'X-Supervisor-Pin': pin };
@@ -170,7 +172,7 @@
     renderHeader();
     renderMap();
     renderOrders();
-    renderRiders();
+    if (!editingRiderId) renderRiders();
   }
 
   function renderHeader() {
@@ -214,10 +216,26 @@
         (assigned
           ? '<div class="oc-rider" style="--rc:' + riderColor + '"><i></i>Motorizado: ' + MA.esc(assigned) + (o.timestamps && o.timestamps.acceptedAt ? ' · ' + MA.fmtTime(o.timestamps.acceptedAt) : '') + '</div>'
           : '<div class="oc-rider" style="--rc:#6b7280"><i></i>Sin motorizado asignado</div>') +
+        MA.renderTimers(o.timestamps, o.status, now) +
         MA.renderTimeline(o.timestamps, o.status) +
         '<div class="oc-actions">' +
           '<a class="btn sm gold" href="/mapa?id=' + encodeURIComponent(o.id) + '" target="_blank" rel="noopener">Abrir mapa</a>' +
+          ((o.messages && o.messages.length)
+            ? '<button class="btn sm ghost" type="button" data-sup-chat="' + MA.esc(o.id) + '">' + MA.CHAT_SVG + ' Chat (' + o.messages.length + ')</button>'
+            : '') +
         '</div>' +
+        ((o.messages && o.messages.length && openChats.has(o.id))
+          ? '<div class="sup-chat-log">' +
+              '<div class="sup-chat-title">Conversacion cliente - motorizado (solo lectura)</div>' +
+              o.messages.map((m) =>
+                '<div class="sup-chat-row ' + (m.sender === 'rider' ? 'from-rider' : 'from-client') + '">' +
+                  '<span class="scr-who">' + MA.esc((m.sender === 'rider' ? 'Motorizado' : 'Cliente') + ' · ' + (m.senderName || '')) + '</span>' +
+                  '<span class="scr-time">' + MA.esc(MA.fmtTime(m.at)) + '</span>' +
+                  '<div class="scr-txt">' + MA.esc(m.text) + '</div>' +
+                '</div>'
+              ).join('') +
+            '</div>'
+          : '') +
       '</article>';
     }).join('');
   }
@@ -235,9 +253,22 @@
       const gpsInfo = r.gpsActive && r.last
         ? 'GPS activo' + (r.last.accuracy != null ? ' · ±' + r.last.accuracy + ' m' : '') + (r.lastGpsAt ? ' · ' + MA.ago(r.lastGpsAt, now) : '')
         : 'GPS apagado / sin senal';
-      const extra = [r.plate, r.phone].filter(Boolean).join(' · ');
+      const phoneText = r.phone ? ('Tel: ' + r.phone) : 'Sin telefono (agregalo para Llamar en Express)';
+      const extra = [r.plate ? ('Moto: ' + r.plate) : '', phoneText].filter(Boolean).join(' · ');
       const curOrderHtml = r.currentOrder
         ? '<div class="rc-order">Pedido en curso: <strong>' + MA.esc(r.currentOrder.id) + '</strong> · ' + MA.esc(MA.st(r.currentOrder.status).label) + (r.currentOrder.address ? ' · ' + MA.esc(r.currentOrder.address) : '') + '</div>'
+        : '';
+      const isEditing = editingRiderId === r.id;
+      const editFormHtml = isEditing
+        ? '<form class="rider-edit-form grid2" data-save-rider="' + MA.esc(r.id) + '" autocomplete="off">' +
+            '<label class="f">Telefono<input name="phone" type="tel" inputmode="tel" value="' + MA.esc(r.phone || '') + '" placeholder="Ej. 987654321" maxlength="20"></label>' +
+            '<label class="f">Moto / Placa<input name="plate" value="' + MA.esc(r.plate || '') + '" placeholder="Opcional" maxlength="24"></label>' +
+            '<label class="f">Nuevo PIN (opcional)<input name="pin" inputmode="numeric" placeholder="Dejar vacio para mantener" maxlength="20"></label>' +
+            '<div class="row-btns" style="align-items:flex-end">' +
+              '<button class="btn sm primary" type="submit">Guardar</button>' +
+              '<button class="btn sm ghost" type="button" data-cancel-edit="1">Cancelar</button>' +
+            '</div>' +
+          '</form>'
         : '';
 
       return '<article class="rider-card" style="--c:' + color + '">' +
@@ -248,16 +279,18 @@
               MA.esc(r.name) +
               '<span class="oc-badge" style="--c:' + color + '"><i></i>' + MA.esc(r.stateLabel || 'Sin GPS') + '</span>' +
             '</div>' +
-            '<div class="rc-sub">' + MA.esc(gpsInfo) + (extra ? ' · ' + MA.esc(extra) : '') + '</div>' +
+            '<div class="rc-sub">' + MA.esc(gpsInfo) + ' · ' + MA.esc(extra) + '</div>' +
           '</div>' +
         '</div>' +
         curOrderHtml +
         '<div class="rc-acts">' +
           (r.pin ? '<span class="rc-pin">PIN: ' + MA.esc(r.pin) + '</span>' : '') +
           (r.pin ? '<button class="btn sm ghost" type="button" data-copy-pin="' + MA.esc(r.pin) + '">Copiar PIN</button>' : '') +
+          (r.isProfile ? '<button class="btn sm ghost" type="button" data-edit-rider="' + MA.esc(r.id) + '">' + (isEditing ? 'Editando' : 'Editar datos') + '</button>' : '') +
           (r.last ? '<button class="btn sm gold" type="button" data-focus="' + MA.esc(r.id) + '">Ver en mapa</button>' : '') +
           (r.isProfile ? '<button class="btn sm danger" type="button" data-del-rider="' + MA.esc(r.id) + '" data-rider-name="' + MA.esc(r.name) + '">Eliminar</button>' : '') +
         '</div>' +
+        editFormHtml +
       '</article>';
     }).join('');
   }
@@ -289,7 +322,49 @@
     }
   });
 
+  $('#ordersList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sup-chat]');
+    if (!btn) return;
+    const id = btn.dataset.supChat;
+    if (openChats.has(id)) openChats.delete(id);
+    else openChats.add(id);
+    renderOrders();
+  });
+
+  $('#ridersList').addEventListener('submit', async (e) => {
+    const form = e.target.closest('form[data-save-rider]');
+    if (!form) return;
+    e.preventDefault();
+    const id = form.dataset.saveRider;
+    const fd = new FormData(form);
+    const body = {
+      phone: String(fd.get('phone') || '').trim(),
+      plate: String(fd.get('plate') || '').trim(),
+    };
+    const nextPin = String(fd.get('pin') || '').trim();
+    if (nextPin) body.pin = nextPin;
+    try {
+      await MA.patchJson('/api/supervisor/riders/' + encodeURIComponent(id), body, supHeaders());
+      editingRiderId = null;
+      MA.toast('Datos del motorizado actualizados');
+      if (stream) stream.refresh();
+    } catch (err) {
+      MA.toast(err.message || 'No se pudieron actualizar los datos');
+    }
+  });
+
   $('#ridersList').addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('button[data-edit-rider]');
+    if (editBtn) {
+      editingRiderId = editingRiderId === editBtn.dataset.editRider ? null : editBtn.dataset.editRider;
+      renderRiders();
+      return;
+    }
+    if (e.target.closest('button[data-cancel-edit]')) {
+      editingRiderId = null;
+      renderRiders();
+      return;
+    }
     const cp = e.target.closest('button[data-copy-pin]');
     if (cp) {
       const ok = await MA.copyText(cp.dataset.copyPin);
@@ -371,5 +446,6 @@
     showLogin('');
   }
 
+  setInterval(() => { if (pin) MA.tickTimers(document, clockSkew); }, 1000);
   if (window.L) boot(); else window.addEventListener('load', boot);
 })();

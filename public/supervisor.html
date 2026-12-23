@@ -8,10 +8,10 @@
 <link rel="icon" type="image/png" href="/assets/favicon.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
 <link rel="stylesheet" href="/assets/leaflet.css">
-<link rel="stylesheet" href="/assets/app.css?v=4">
+<link rel="stylesheet" href="/assets/app.css?v=5">
 <script src="/assets/leaflet.js" defer></script>
-<script src="/assets/common.js?v=4" defer></script>
-<script src="/assets/supervisor.js?v=4" defer></script>
+<script src="/assets/common.js?v=5" defer></script>
+<script src="/assets/supervisor.js?v=5" defer></script>
 </head>
 <body>
 
@@ -127,7 +127,7 @@
           <form id="riderForm" class="grid2" autocomplete="off">
             <label class="f">Nombre *<input id="rName" placeholder="Ej. Carlos" maxlength="40" required></label>
             <label class="f">PIN *<input id="rPin" placeholder="Ej. 4821" inputmode="numeric" maxlength="20" required></label>
-            <label class="f">Telefono<input id="rPhone" placeholder="Opcional" maxlength="20"></label>
+            <label class="f">Telefono (para Llamar)<input id="rPhone" type="tel" inputmode="tel" placeholder="Ej. 987654321" maxlength="20"></label>
             <label class="f">Moto / Placa<input id="rPlate" placeholder="Opcional" maxlength="24"></label>
             <div class="row-btns" style="grid-column:1/-1">
               <button class="btn primary sm" type="submit" id="btnCreateRider">Crear motorizado</button>
