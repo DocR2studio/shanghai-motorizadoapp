@@ -43,10 +43,11 @@
   function fmtTime(ts) {
     if (!ts) return '';
     try {
-      return new Date(ts).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', hour12: false });
+      return new Date(ts).toLocaleTimeString('es-PE', { hour: 'numeric', minute: '2-digit', hour12: true });
     } catch (_) {
       const d = new Date(ts);
-      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      const h = d.getHours();
+      return (h % 12 || 12) + ':' + String(d.getMinutes()).padStart(2, '0') + ' ' + (h < 12 ? 'a. m.' : 'p. m.');
     }
   }
 
