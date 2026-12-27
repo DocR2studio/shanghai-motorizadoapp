@@ -171,7 +171,7 @@ function prune() {
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Supervisor-Pin, X-Rider-Token, X-Rider-Pin',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Supervisor-Pin, X-Rider-Token, X-Rider-Pin, X-Request-Secret',
   'Access-Control-Max-Age': '86400',
 };
 function sendJson(res, code, obj) {
@@ -727,8 +727,14 @@ function syncOrderSession(o, live) {
   return s;
 }
 
+  const customers = require('./customers').createCustomers({ env: process.env, baseDir: __dirname, sendJson, readJson, supPinOk, getSupPin });
+
 // ---------- rutas API ----------
 async function handleApi(req, res, url, pathname) {
+  if (pathname.startsWith('/api/customers/') || pathname.startsWith('/api/supervisor/customers')) {
+    const handled = await customers.handle(req, res, url, pathname);
+    if (handled !== false) return handled;
+  }
   if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
     return sendJson(res, 200, {
       ok: true,
@@ -736,6 +742,7 @@ async function handleApi(req, res, url, pathname) {
       onlineRiders: [...riderLive.values()].filter((l) => isGpsLive(l)).length,
       orders: orders.size,
       sessions: sessions.size,
+      customerStorage: customers.storeKind(),
       time: new Date().toISOString(),
     });
   }

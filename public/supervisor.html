@@ -8,10 +8,10 @@
 <link rel="icon" type="image/png" href="/assets/favicon.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
 <link rel="stylesheet" href="/assets/leaflet.css">
-<link rel="stylesheet" href="/assets/app.css?v=7">
+<link rel="stylesheet" href="/assets/app.css?v=7"><link rel="stylesheet" href="/assets/premium.css?v=2">
 <script src="/assets/leaflet.js" defer></script>
 <script src="/assets/common.js?v=7" defer></script>
-<script src="/assets/supervisor.js?v=7" defer></script>
+<script src="/assets/supervisor.js?v=8" defer></script>
 </head>
 <body>
 
@@ -70,6 +70,9 @@
     <button class="sup-tab" data-tab="riders" type="button">
       Motorizados <span class="cnt" id="tabRidersCnt">0</span>
     </button>
+    <button class="sup-tab" data-tab="clientes" type="button">
+      Clientes <span class="cnt" id="tabClientesCnt">0</span>
+    </button>
     <button class="sup-tab" data-tab="map" type="button">
       Mapa
     </button>
@@ -114,6 +117,22 @@
           <span class="pill" id="ordersPendingBadge">0 pendientes</span>
         </div>
         <div id="ordersList"></div>
+      </div>
+
+
+      <!-- TAB CLIENTES -->
+      <div id="secClientes" hidden>
+        <div class="sec-head">
+          <h2>Solicitudes de registro</h2>
+          <span class="pill" id="cliPendingBadge">0 solicitudes</span>
+        </div>
+        <div id="cliPending"></div>
+
+        <div class="sec-head">
+          <h2>Clientes verificados</h2>
+          <span class="pill" id="cliApprovedBadge">0 clientes</span>
+        </div>
+        <div id="cliApproved"></div>
       </div>
 
       <!-- TAB MOTORIZADOS -->

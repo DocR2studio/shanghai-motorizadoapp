@@ -33,6 +33,7 @@
     initMap();
     applyTabLayout();
     connect();
+    loadClientes();
   }
 
   // ---------- Login / Logout ----------
@@ -70,11 +71,13 @@
       const sideTab = activeTab === 'map' ? 'orders' : activeTab;
       $('#secOrders').hidden = sideTab !== 'orders';
       $('#secRiders').hidden = sideTab !== 'riders';
+      $('#secClientes').hidden = sideTab !== 'clientes';
     } else {
       $('#paneMap').hidden = activeTab !== 'map';
       $('#paneSide').hidden = activeTab === 'map';
       $('#secOrders').hidden = activeTab !== 'orders';
       $('#secRiders').hidden = activeTab !== 'riders';
+      $('#secClientes').hidden = activeTab !== 'clientes';
     }
     if (map && !$('#paneMap').hidden) setTimeout(() => map.invalidateSize(), 120);
   }
@@ -429,6 +432,79 @@
     }
   });
 
+
+  // ---------- Clientes: registro y verificacion ----------
+  let clientes = { pending: [], customers: [] };
+  let clientesTimer = null;
+  const cliEsc = (s) => MA.esc(String(s == null ? '' : s));
+  function hora12(ts) {
+    try { return new Date(ts).toLocaleString('es-PE', { timeZone: 'America/Lima', day: '2-digit', month: '2-digit', hour: 'numeric', minute: '2-digit', hour12: true }); } catch (_) { return ''; }
+  }
+  function horaSolo(ts) {
+    try { return new Date(ts).toLocaleTimeString('es-PE', { timeZone: 'America/Lima', hour: 'numeric', minute: '2-digit', hour12: true }); } catch (_) { return ''; }
+  }
+  function renderClientes() {
+    const pend = $('#cliPending'), list = $('#cliApproved');
+    if (!pend || !list) return;
+    const cnt = $('#tabClientesCnt'); if (cnt) cnt.textContent = String(clientes.pending.filter((r) => !r.expired && !r.locked).length);
+    const badge = $('#cliPendingBadge'); if (badge) badge.textContent = clientes.pending.length + (clientes.pending.length === 1 ? ' solicitud' : ' solicitudes');
+    const badge2 = $('#cliApprovedBadge'); if (badge2) badge2.textContent = clientes.customers.length + (clientes.customers.length === 1 ? ' cliente' : ' clientes');
+    // No repintar mientras el supervisor selecciona texto de un mensaje
+    const ae = document.activeElement;
+    if (ae && ae.classList && ae.classList.contains('cli-msg') && pend.contains(ae)) return;
+    pend.innerHTML = clientes.pending.length ? clientes.pending.map((r) => {
+      const estado = r.locked ? '<span class="cli-expired">Bloqueada por intentos fallidos</span>' : r.expired ? '<span class="cli-expired">Código vencido</span>' : 'Vence ' + cliEsc(horaSolo(r.expiresAt));
+      return '<article class="cli-card" data-req="' + cliEsc(r.id) + '">' +
+        '<div class="cli-top"><div><div class="cli-name">' + cliEsc(r.name) + '</div><div class="cli-sub">+51 ' + cliEsc(r.phone) + ' · ' + cliEsc(hora12(r.createdAt)) + (r.returning ? ' · Cliente registrado, nuevo equipo' : '') + '</div></div><span class="cli-ref">' + cliEsc(r.userLabel) + '</span></div>' +
+        '<div class="cli-code"><small>Código de verificación</small><b>' + cliEsc(r.code) + '</b></div>' +
+        '<textarea class="cli-msg" readonly aria-label="Mensaje para el cliente">' + cliEsc(r.message) + '</textarea>' +
+        '<div class="cli-meta">' + estado + (r.attempts ? ' · Intentos fallidos: ' + Number(r.attempts) : '') + '</div>' +
+        '<div class="cli-acts">' +
+          '<button class="btn gold sm" type="button" data-cli="copy"><svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copiar mensaje</button>' +
+          '<a class="btn ghost sm" href="' + cliEsc(r.waCustomerUrl) + '" target="_blank" rel="noopener">Enviar por WhatsApp</a>' +
+          '<button class="btn danger sm" type="button" data-cli="reject">Rechazar</button>' +
+        '</div></article>';
+    }).join('') : '<div class="empty">No hay solicitudes de registro pendientes.</div>';
+    list.innerHTML = clientes.customers.length ? clientes.customers.map((c) =>
+      '<article class="cli-card approved" data-cli-id="' + cliEsc(c.id) + '">' +
+      '<div class="cli-top"><div><div class="cli-name">' + cliEsc(c.name) + '</div><div class="cli-sub">+51 ' + cliEsc(c.phone) + ' · Registrado ' + cliEsc(hora12(c.createdAt)) + '</div></div><span class="cli-ref">' + cliEsc(c.userLabel) + '</span></div>' +
+      '<div class="cli-acts"><button class="btn danger sm" type="button" data-cli="remove">Eliminar cliente</button></div></article>').join('') : '<div class="empty">Todavía no hay clientes verificados.</div>';
+  }
+  async function loadClientes() {
+    if (!pin) return;
+    try {
+      const d = await MA.api('/api/supervisor/customers', { headers: supHeaders() });
+      clientes = { pending: d.pending || [], customers: d.customers || [] };
+      renderClientes();
+    } catch (_) {}
+  }
+  async function copyText(text, el) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+    try { el.focus(); el.select(); return document.execCommand('copy'); } catch (_) { return false; }
+  }
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-cli]');
+    if (!b) return;
+    const act = b.dataset.cli;
+    try {
+      if (act === 'copy') {
+        const card = b.closest('.cli-card'); const ta = card.querySelector('.cli-msg');
+        const okr = await copyText(ta.value, ta);
+        MA.toast(okr ? 'Mensaje copiado' : 'No se pudo copiar. Mantén pulsado el mensaje para copiarlo.');
+      } else if (act === 'reject') {
+        const id = b.closest('.cli-card').dataset.req;
+        if (!confirm('¿Rechazar esta solicitud de registro?')) return;
+        await MA.api('/api/supervisor/customers/requests/' + encodeURIComponent(id) + '/reject', { method: 'POST', headers: supHeaders() });
+        MA.toast('Solicitud rechazada'); await loadClientes();
+      } else if (act === 'remove') {
+        const id = b.closest('.cli-card').dataset.cliId;
+        if (!confirm('¿Eliminar este cliente? Se cerrará su sesión y deberá verificarse de nuevo.')) return;
+        await MA.api('/api/supervisor/customers/' + encodeURIComponent(id), { method: 'DELETE', headers: supHeaders() });
+        MA.toast('Cliente eliminado'); await loadClientes();
+      }
+    } catch (err) { MA.toast(err.message || 'No se pudo completar la acción'); }
+  });
+
   // ---------- Arranque ----------
   async function boot() {
     let saved = '';
@@ -447,5 +523,7 @@
   }
 
   setInterval(() => { if (pin) MA.tickTimers(document, clockSkew); }, 1000);
+  setInterval(loadClientes, 5000);
+
   if (window.L) boot(); else window.addEventListener('load', boot);
 })();
