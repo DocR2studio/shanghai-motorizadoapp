@@ -137,25 +137,45 @@ function scheduleSaveOrders() {
   }, 600);
 }
 
-let saveRidersTimer = null;
-function loadRiders() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(RIDERS_FILE, 'utf8'));
-    for (const r of raw.riders || []) {
-      if (r && r.id && r.name && r.pin) riderProfiles.set(r.id, r);
-    }
-  } catch (_) {}
+// Perfiles de motorizados: almacenamiento durable (repo privado GitHub) o archivo local solo en pruebas.
+let riderStore = null;
+function getRiderStore() {
+  if (!riderStore) riderStore = require('./customers').createRiderStore({ env: process.env, baseDir: __dirname, customersStore: customers.store });
+  return riderStore;
 }
-function scheduleSaveRiders() {
-  if (saveRidersTimer) return;
-  saveRidersTimer = setTimeout(() => {
-    saveRidersTimer = null;
-    try {
-      fs.mkdirSync(path.dirname(RIDERS_FILE), { recursive: true });
-      fs.writeFileSync(RIDERS_FILE + '.tmp', JSON.stringify({ riders: [...riderProfiles.values()] }));
-      fs.renameSync(RIDERS_FILE + '.tmp', RIDERS_FILE);
-    } catch (_) {}
-  }, 400);
+let ridersLoaded = false;
+let riderChain = Promise.resolve();
+function riderStoreKind() { return getRiderStore().kind; }
+async function loadRiders() {
+  try {
+    const raw = await getRiderStore().load();
+    if (raw !== undefined) {
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.riders)) throw new Error('Formato inesperado en los perfiles guardados');
+      riderProfiles.clear();
+      for (const r of raw.riders) if (r && r.id && r.name && r.pin) riderProfiles.set(r.id, r);
+    }
+    ridersLoaded = true;
+    console.log('[motorizados] almacenamiento: ' + getRiderStore().kind + ' · perfiles: ' + riderProfiles.size);
+  } catch (e) {
+    // Una carga fallida nunca escribe ni borra lo guardado.
+    ridersLoaded = false;
+    console.error('[motorizados] no se pudieron cargar los perfiles; no se guardara nada hasta lograr cargarlos');
+  }
+  return ridersLoaded;
+}
+function snapshotRiders() { return new Map([...riderProfiles].map(([k, v]) => [k, Object.assign({}, v)])); }
+function restoreRiders(before) { riderProfiles.clear(); for (const [k, v] of before) riderProfiles.set(k, v); }
+// Guarda los perfiles actuales. Si falla, restaura el estado anterior en memoria y lanza error.
+async function persistRiders(before) {
+  if (!ridersLoaded) {
+    restoreRiders(before);
+    await loadRiders();
+    throw new Error('No se pudo acceder al almacenamiento de motorizados; intenta de nuevo');
+  }
+  const run = riderChain.then(() => getRiderStore().save({ riders: [...riderProfiles.values()] }));
+  riderChain = run.catch(() => {});
+  try { await run; }
+  catch (e) { restoreRiders(before); throw e; }
 }
 
 function prune() {
@@ -743,6 +763,8 @@ async function handleApi(req, res, url, pathname) {
       orders: orders.size,
       sessions: sessions.size,
       customerStorage: customers.storeKind(),
+      riderStorage: riderStoreKind(),
+      riderProfilesLoaded: ridersLoaded,
       time: new Date().toISOString(),
     });
   }
@@ -1005,8 +1027,9 @@ async function handleApi(req, res, url, pathname) {
       active: true,
       createdAt: Date.now(),
     };
+    const before = snapshotRiders();
     riderProfiles.set(id, profile);
-    scheduleSaveRiders();
+    try { await persistRiders(before); } catch (e) { return sendJson(res, 503, { ok: false, error: 'No se pudo guardar el motorizado. Intenta de nuevo.' }); }
     broadcastFleet();
     return sendJson(res, 201, { ok: true, rider: profile });
   }
@@ -1015,11 +1038,12 @@ async function handleApi(req, res, url, pathname) {
   if (delRiderMatch && req.method === 'DELETE') {
     if (!supPinOk(getSupPin(req, url, null))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
     const id = decodeURIComponent(delRiderMatch[1]);
+    const beforeDel = snapshotRiders();
     const existed = riderProfiles.delete(id);
     if (!existed) return sendJson(res, 404, { ok: false, error: 'Motorizado no encontrado' });
+    try { await persistRiders(beforeDel); } catch (e) { riderProfiles.set(id, beforeDel.get(id)); return sendJson(res, 503, { ok: false, error: 'No se pudo eliminar el motorizado. Intenta de nuevo.' }); }
     for (const [tok, s] of riderTokens) if (s.riderId === id) riderTokens.delete(tok);
     riderLive.delete(id);
-    scheduleSaveRiders();
     broadcastFleet();
     return sendJson(res, 200, { ok: true, id, deleted: true });
   }
@@ -1031,6 +1055,7 @@ async function handleApi(req, res, url, pathname) {
     const id = decodeURIComponent(delRiderMatch[1]);
     const p = riderProfiles.get(id);
     if (!p) return sendJson(res, 404, { ok: false, error: 'Motorizado no encontrado' });
+    const beforeEdit = snapshotRiders();
 
     if (b.name !== undefined) {
       const nextName = cleanName(b.name, '');
@@ -1043,7 +1068,7 @@ async function handleApi(req, res, url, pathname) {
     if (b.plate !== undefined) p.plate = cleanText(b.plate, 24);
     if (b.pin !== undefined && String(b.pin).trim() !== '') {
       const nextPin = cleanText(b.pin, 20);
-      if (nextPin.length < 3) return sendJson(res, 400, { ok: false, error: 'El PIN debe tener al menos 3 caracteres' });
+      if (nextPin.length < 3) { restoreRiders(beforeEdit); return sendJson(res, 400, { ok: false, error: 'El PIN debe tener al menos 3 caracteres' }); }
       p.pin = nextPin;
     }
 
@@ -1052,7 +1077,12 @@ async function handleApi(req, res, url, pathname) {
     for (const tok of riderTokens.values()) {
       if (tok.riderId === id) { tok.name = p.name; tok.phone = p.phone; tok.plate = p.plate; }
     }
-    scheduleSaveRiders();
+    try { await persistRiders(beforeEdit); } catch (e) {
+      const live0 = riderLive.get(id); const p0 = riderProfiles.get(id);
+      if (live0 && p0) { live0.name = p0.name; live0.phone = p0.phone; live0.plate = p0.plate; }
+      for (const tok of riderTokens.values()) if (tok.riderId === id && p0) { tok.name = p0.name; tok.phone = p0.phone; tok.plate = p0.plate; }
+      return sendJson(res, 503, { ok: false, error: 'No se pudo guardar el cambio del motorizado. Intenta de nuevo.' });
+    }
     broadcastFleet();
     broadcastOrders();
     // Notify any active order subscriber so Express receives updated riderPhone/riderPlate immediately
@@ -1450,10 +1480,9 @@ server.headersTimeout = 70000;
 
 loadSessions();
 loadOrders();
-loadRiders();
-server.listen(PORT, HOST, () => {
+loadRiders().finally(() => server.listen(PORT, HOST, () => {
   console.log('[motorizadoapp] escuchando en http://' + HOST + ':' + PORT + '  (panel: /  supervisor: /supervisor  mapa: /mapa?id=SH-101)');
-});
+}));
 function shutdown() { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

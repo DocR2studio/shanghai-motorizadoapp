@@ -55,6 +55,14 @@ function run(cmd, args, opts) {
   });
 }
 
+// Candado global: serializa todas las operaciones git sobre el repo privado (clientes y motorizados).
+let gitLockChain = Promise.resolve();
+function withGitLock(fn) {
+  const run = gitLockChain.then(fn, fn);
+  gitLockChain = run.catch(() => {});
+  return run;
+}
+
 class GitDeployKeyStore {
   constructor({ keyB64, repo, filePath, branch }) {
     this.kind = 'github-privado-ssh';
@@ -110,7 +118,8 @@ class GitDeployKeyStore {
     if (c.code) throw new Error('No se pudo preparar el almacenamiento privado');
     return true;
   }
-  async load() {
+  load() { return withGitLock(() => this.loadUnlocked()); }
+  async loadUnlocked() {
     const exists = await this.fetchBranch();
     if (!exists) return emptyData();
     const file = path.join(this.work, this.path);
@@ -121,7 +130,8 @@ class GitDeployKeyStore {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('El archivo de clientes guardado tiene un formato inesperado');
     return normalize(parsed);
   }
-  async save(data) {
+  save(data) { return withGitLock(() => this.saveUnlocked(data)); }
+  async saveUnlocked(data) {
     // Siempre parte del estado remoto actual antes de escribir.
     const exists = await this.fetchBranch();
     const file = path.join(this.work, this.path);
@@ -141,6 +151,39 @@ class GitDeployKeyStore {
     if (r.code) throw new Error('git commit fallo');
     r = await this.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + this.branch]);
     if (r.code) throw new Error('No se pudo guardar en el almacenamiento privado');
+  }
+  // Lee un archivo JSON cualquiera del repo. Devuelve undefined si no existe.
+  readJsonFile(filePath) {
+    return withGitLock(async () => {
+      const exists = await this.fetchBranch();
+      if (!exists) return undefined;
+      const file = path.join(this.work, filePath);
+      if (!fs.existsSync(file)) return undefined;
+      const raw = fs.readFileSync(file, 'utf8');
+      try { return JSON.parse(raw); } catch (_) { throw new Error('El archivo guardado no es JSON valido: ' + filePath); }
+    });
+  }
+  // Escribe un archivo JSON cualquiera; parte siempre del estado remoto actual y no toca otros archivos.
+  writeJsonFile(filePath, data, message) {
+    return withGitLock(async () => {
+      const exists = await this.fetchBranch();
+      const file = path.join(this.work, filePath);
+      if (!exists) {
+        const o = await this.git(['checkout', '-q', '--orphan', this.branch]);
+        if (o.code) throw new Error('No se pudo crear la rama de almacenamiento');
+        await this.git(['rm', '-rfq', '--cached', '.']);
+      }
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(data, null, 1));
+      let r = await this.git(['add', '--', filePath]);
+      if (r.code) throw new Error('git add fallo');
+      const st = await this.git(['diff', '--cached', '--quiet']);
+      if (st.code === 0) return;
+      r = await this.git(['commit', '-q', '-m', message || 'Actualizar almacenamiento Shanghai Express']);
+      if (r.code) throw new Error('git commit fallo');
+      r = await this.git(['push', '-q', 'origin', 'HEAD:refs/heads/' + this.branch]);
+      if (r.code) throw new Error('No se pudo guardar en el almacenamiento privado');
+    });
   }
 }
 
@@ -371,7 +414,35 @@ function createCustomers({ env, baseDir, sendJson, readJson, supPinOk, getSupPin
     return false;
   }
 
-  return { handle, load, storeKind: () => store.kind };
+  return { handle, load, storeKind: () => store.kind, store };
 }
 
-module.exports = { createCustomers, FileStore, GitDeployKeyStore };
+// ---------- perfiles de motorizados ----------
+class RiderFileStore {
+  constructor(file) { this.file = file; this.kind = 'archivo-local'; }
+  async load() {
+    try { return JSON.parse(fs.readFileSync(this.file, 'utf8')); }
+    catch (e) { if (e.code === 'ENOENT') return undefined; throw e; }
+  }
+  async save(data) {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    fs.writeFileSync(this.file + '.tmp', JSON.stringify(data, null, 1));
+    fs.renameSync(this.file + '.tmp', this.file);
+  }
+}
+class RiderGitStore {
+  constructor(gitStore, filePath) { this.git = gitStore; this.path = filePath; this.kind = 'github-privado-ssh'; }
+  async load() { return this.git.readJsonFile(this.path); }
+  async save(data) { return this.git.writeJsonFile(this.path, data, 'Actualizar motorizados Shanghai Express'); }
+}
+function createRiderStore({ env, baseDir, customersStore }) {
+  env = env || process.env;
+  const prod = env.NODE_ENV === 'production' || !!env.RENDER;
+  if (customersStore instanceof GitDeployKeyStore) {
+    return new RiderGitStore(customersStore, env.RIDERS_GITHUB_PATH || 'motorizados/riders.json');
+  }
+  if (prod) return new DisabledStore('Almacenamiento durable de motorizados no configurado');
+  return new RiderFileStore(env.RIDERS_FILE || path.join(baseDir, 'data', 'riders.json'));
+}
+
+module.exports = { createCustomers, FileStore, GitDeployKeyStore, createRiderStore };
