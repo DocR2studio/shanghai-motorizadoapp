@@ -13,6 +13,7 @@ const VALID_AUDIENCES = new Set(['all', 'chifa', 'motorizado', 'supervisor']);
 const FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging';
 const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const MAX_DEVICES = 10000;
+const ANNOUNCEMENT_WINDOW_MS = 10 * 60 * 1000;
 const STATUS_LABELS = {
   pendiente: 'Cocinando',
   accepted: 'Cocinando · Carrera aceptada',
@@ -720,6 +721,36 @@ function createPush({
       return sendJson(res, 200, { ok: true });
     }
 
+    // Avisos del supervisor para las paginas web (solo lectura, publico, sin datos internos).
+    // Las paginas de Chifa (?audience=chifa) y de Motorizado (?audience=motorizado) consultan aqui
+    // para mostrar el banner dentro de la web. Dentro de los APK no se usa (ahi llega por FCM).
+    if (pathname === '/api/push/announcements' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const audience = String(url.searchParams.get('audience') || '').trim().toLowerCase();
+      if (audience !== 'chifa' && audience !== 'motorizado') {
+        return sendJson(res, 400, { ok: false, error: 'Audiencia inválida' });
+      }
+      await ensureLoaded();
+      const now = Date.now();
+      const list = [];
+      for (const h of Array.isArray(data.history) ? data.history : []) {
+        if (!h || typeof h !== 'object') continue;
+        const at = Number(h.at);
+        if (!Number.isFinite(at) || at <= 0) continue;
+        if (now - at > ANNOUNCEMENT_WINDOW_MS || at - now > 60 * 1000) continue;
+        const aud = typeof h.audience === 'string' ? h.audience : 'all';
+        if (aud !== 'all' && aud !== audience) continue;
+        list.push({
+          id: typeof h.id === 'string' && h.id ? h.id : String(at),
+          at,
+          audience: aud,
+          title: cleanStr(h.title, 80),
+          body: cleanStr(h.body, 300),
+        });
+      }
+      list.sort((a, b) => a.at - b.at);
+      return sendJson(res, 200, { ok: true, audience, now, announcements: list.slice(-5) });
+    }
+
     // Panel Supervisor: estado y conteo de dispositivos
     if (pathname === '/api/supervisor/push/status' && req.method === 'GET') {
       if (!supPinOk(getSupPin(req, url, null))) {
@@ -790,10 +821,11 @@ function createPush({
 
       data.history = Array.isArray(data.history) ? data.history : [];
       data.history.push({
+        id: 'b' + now.toString(36) + crypto.randomBytes(3).toString('hex'),
         at: now,
         audience,
         title,
-        body: cut(body, 140),
+        body,
         targeted: result.targeted,
         sent: result.sent,
         failed: result.failed,
