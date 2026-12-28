@@ -123,3 +123,7 @@ label.f{color:#c9dccf;letter-spacing:.3px}
 .push-hist-top span{font-size:.75rem;color:#a9c4b6;white-space:nowrap}
 .push-hist-item p{margin:0 0 6px;color:#f6f1e4;font-size:.85rem;line-height:1.35}
 .push-hist-meta{font-size:.76rem;color:#a9c4b6}
+
+.order-form-msg{margin:4px 0 0;font-size:.86rem;line-height:1.35}
+.order-form-msg.ok{color:#bbf7d0}
+.order-form-msg.bad{color:#fecaca}

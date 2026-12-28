@@ -199,7 +199,7 @@
   function renderOrders() {
     const el = $('#ordersList');
     if (!fleet.orders.length) {
-      el.innerHTML = '<div class="empty">No hay pedidos todavia. Los pedidos de Shanghai Express o de prueba apareceran aqui en vivo.</div>';
+      el.innerHTML = '<div class="empty">No hay pedidos todavía. Los pedidos de Shanghai Express o los agregados aquí aparecerán en vivo.</div>';
       return;
     }
     const now = Date.now() + clockSkew;
@@ -406,37 +406,49 @@
     }
   });
 
-  // ---------- Acciones: Pedido de prueba y Limpiar pruebas ----------
-  $('#testForm').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    try {
-      const d = await MA.postJson('/api/orders', {
-        isTest: true,
-        source: 'prueba',
-        customerName: $('#tCustomer').value.trim() || 'Cliente de prueba',
-        phone: $('#tPhone').value.trim(),
-        address: $('#tAddress').value.trim() || 'Av. Arenas 420, Abancay',
-        items: $('#tItems').value.trim() || '1 Chaufa con pollo',
-        total: 32,
-        payment: 'Yape',
-      }, supHeaders());
-      MA.toast('Pedido de prueba ' + d.id + ' creado');
-      if (stream) stream.refresh();
-    } catch (err) {
-      MA.toast(err.message || 'No se pudo crear el pedido de prueba');
-    }
-  });
+  // ---------- Agregar pedido real desde Supervisor ----------
+  function showOrderFormMsg(text, ok) {
+    const el = $('#orderFormMsg');
+    if (!el) return;
+    el.hidden = !text;
+    el.textContent = text || '';
+    el.classList.toggle('ok', !!ok);
+    el.classList.toggle('bad', !ok && !!text);
+  }
 
-  $('#btnClean').addEventListener('click', async () => {
-    try {
-      const d = await MA.api('/api/orders/tests', { method: 'DELETE', headers: supHeaders() });
-      const n = (d.removed || []).length;
-      MA.toast(n ? 'Se eliminaron ' + n + ' pedido(s) de prueba' : 'No habia pedidos de prueba para limpiar');
-      if (stream) stream.refresh();
-    } catch (err) {
-      MA.toast(err.message || 'No se pudieron limpiar las pruebas');
-    }
-  });
+  if ($('#orderForm')) {
+    $('#orderForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const customerName = $('#oCustomer').value.trim();
+      const phone = $('#oPhone').value.trim();
+      const address = $('#oAddress').value.trim();
+      const items = $('#oItems').value.trim();
+      if (!customerName || !phone || !address || !items) {
+        showOrderFormMsg('Completa cliente, teléfono, dirección y detalle del pedido.', false);
+        return;
+      }
+      const btn = $('#btnCreateOrder');
+      if (btn) btn.disabled = true;
+      showOrderFormMsg('', false);
+      try {
+        const d = await MA.postJson('/api/supervisor/orders', {
+          customerName, phone, address, items,
+        }, supHeaders());
+        $('#oCustomer').value = '';
+        $('#oPhone').value = '';
+        $('#oAddress').value = '';
+        $('#oItems').value = '';
+        showOrderFormMsg('Pedido ' + d.id + ' creado.', true);
+        MA.toast('Pedido ' + d.id + ' creado');
+        if (stream) stream.refresh();
+      } catch (err) {
+        showOrderFormMsg(err.message || 'No se pudo crear el pedido.', false);
+        MA.toast(err.message || 'No se pudo crear el pedido');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
 
 
   // ---------- Clientes: registro y verificacion ----------

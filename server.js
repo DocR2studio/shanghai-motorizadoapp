@@ -1135,21 +1135,14 @@ async function handleApi(req, res, url, pathname) {
   }
 
   // ---- Pedidos: crear, listar, ver, SSE ----
-  if (pathname === '/api/orders' && req.method === 'POST') {
-    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+  async function createStoredOrder(b, opts) {
+    opts = opts || {};
     const givenId = typeof b.id === 'string' && b.id.trim() ? normalizeId(b.id) : null;
-    if (typeof b.id === 'string' && b.id.trim() && !givenId) return sendJson(res, 400, { ok: false, error: 'Codigo invalido' });
-    const isSup = supPinOk(getSupPin(req, url, b));
-    const isRider = !!authRider(req, url, b);
-    const isStaff = isSup || isRider;
-    const isTest = b.isTest === true || b.isTest === 'true' || (givenId && /^PRUEBA-/i.test(givenId));
-    if (isTest && !isStaff) return sendJson(res, 401, { ok: false, error: 'Los pedidos de prueba requieren PIN' });
+    if (typeof b.id === 'string' && b.id.trim() && !givenId) return { error: 'Codigo invalido', status: 400 };
+    const isTest = !opts.forceReal && (b.isTest === true || b.isTest === 'true' || (givenId && /^PRUEBA-/i.test(givenId)));
     let id = givenId;
-    if (id && findOrder(id)) return sendJson(res, 409, { ok: false, error: 'Ya existe un pedido con ese codigo' });
+    if (id && findOrder(id)) return { error: 'Ya existe un pedido con ese codigo', status: 409 };
     if (!id) id = nextOrderId(isTest);
-    const authHdr = req.headers['authorization'] || '';
-    const bearerTok = /^Bearer\s+/i.test(authHdr) ? authHdr.replace(/^Bearer\s+/i, '').trim() : '';
-    const verifiedCustomer = bearerTok ? await customers.verifySessionToken(bearerTok) : null;
     const items = cleanItems(b.items);
     const total = num(b.total);
     const now = Date.now();
@@ -1157,14 +1150,14 @@ async function handleApi(req, res, url, pathname) {
       id,
       items,
       total: total !== null && total >= 0 ? +total.toFixed(2) : null,
-      customerId: verifiedCustomer ? verifiedCustomer.id : '',
+      customerId: opts.customerId || '',
       customerName: cleanText(b.customerName, 60),
       address: cleanText(b.address, 160),
       notes: cleanText(b.notes, 200),
       phone: cleanText(b.phone, 24),
       payment: cleanText(b.payment, 30),
       isTest: !!isTest,
-      source: cleanText(b.source, 30) || 'web',
+      source: cleanText(opts.source || b.source, 30) || 'web',
       status: 'pendiente',
       assignedRiderId: '',
       assignedRiderName: '',
@@ -1192,8 +1185,47 @@ async function handleApi(req, res, url, pathname) {
       const view = publicLiveView(id);
       for (const clientRes of subscribers.get(id)) sseSend(clientRes, 'update', view);
     }
-    push.notifyNewOrder(o).catch(() => {});
-    return sendJson(res, 201, { ok: true, id, order: orderView(o), serverTime: now });
+    if (push) push.notifyNewOrder(o).catch(() => {});
+    return { id, order: o, now };
+  }
+
+  // Pedido real creado por el supervisor. Mismo camino que un pedido de Shanghai Express.
+  if (pathname === '/api/supervisor/orders' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON inválido' }); }
+    if (!supPinOk(getSupPin(req, url, b))) return sendJson(res, 401, { ok: false, error: 'PIN de supervisor incorrecto' });
+    const customerName = cleanText(b.customerName, 60);
+    const phone = cleanText(b.phone, 24);
+    const address = cleanText(b.address, 160);
+    const itemsText = typeof b.items === 'string' ? b.items.trim() : '';
+    if (!customerName || !phone || !address || !itemsText) {
+      return sendJson(res, 400, { ok: false, error: 'Completa cliente, teléfono, dirección y detalle del pedido.' });
+    }
+    const created = await createStoredOrder({
+      customerName,
+      phone,
+      address,
+      items: itemsText,
+      notes: b.notes,
+      payment: b.payment,
+    }, { forceReal: true, source: 'supervisor' });
+    if (created.error) return sendJson(res, created.status || 400, { ok: false, error: created.error });
+    return sendJson(res, 201, { ok: true, id: created.id, order: orderView(created.order), serverTime: created.now });
+  }
+
+  if (pathname === '/api/orders' && req.method === 'POST') {
+    let b; try { b = await readJson(req); } catch (e) { return sendJson(res, 400, { ok: false, error: 'JSON invalido' }); }
+    const isSup = supPinOk(getSupPin(req, url, b));
+    const isRider = !!authRider(req, url, b);
+    const isStaff = isSup || isRider;
+    const givenId = typeof b.id === 'string' && b.id.trim() ? normalizeId(b.id) : null;
+    const isTest = b.isTest === true || b.isTest === 'true' || (givenId && /^PRUEBA-/i.test(givenId));
+    if (isTest && !isStaff) return sendJson(res, 401, { ok: false, error: 'Los pedidos de prueba requieren PIN' });
+    const authHdr = req.headers['authorization'] || '';
+    const bearerTok = /^Bearer\s+/i.test(authHdr) ? authHdr.replace(/^Bearer\s+/i, '').trim() : '';
+    const verifiedCustomer = bearerTok ? await customers.verifySessionToken(bearerTok) : null;
+    const created = await createStoredOrder(b, { customerId: verifiedCustomer ? verifiedCustomer.id : '' });
+    if (created.error) return sendJson(res, created.status || 400, { ok: false, error: created.error });
+    return sendJson(res, 201, { ok: true, id: created.id, order: orderView(created.order), serverTime: created.now });
   }
 
   if (pathname === '/api/orders' && req.method === 'GET') {

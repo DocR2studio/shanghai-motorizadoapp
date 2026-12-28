@@ -8,10 +8,10 @@
 <link rel="icon" type="image/png" href="/assets/favicon.png">
 <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
 <link rel="stylesheet" href="/assets/leaflet.css">
-<link rel="stylesheet" href="/assets/app.css?v=7"><link rel="stylesheet" href="/assets/premium.css?v=4">
+<link rel="stylesheet" href="/assets/app.css?v=7"><link rel="stylesheet" href="/assets/premium.css?v=5">
 <script src="/assets/leaflet.js" defer></script>
 <script src="/assets/common.js?v=7" defer></script>
-<script src="/assets/supervisor.js?v=10" defer></script>
+<script src="/assets/supervisor.js?v=11" defer></script>
 </head>
 <body>
 
@@ -95,23 +95,20 @@
         <section class="card" style="padding:12px">
           <h2>
             <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-            Pedido de prueba <span class="tag-test">Prueba</span>
+            Agregar pedido
           </h2>
-          <form id="testForm" class="grid2" autocomplete="off">
-            <label class="f">Cliente<input id="tCustomer" value="Cliente de prueba" maxlength="60"></label>
-            <label class="f">Telefono<input id="tPhone" value="999000111" maxlength="20"></label>
-            <label class="f full">Direccion<input id="tAddress" value="Av. Arenas 420, Abancay" maxlength="160"></label>
-            <label class="f full">Detalle del pedido<input id="tItems" value="1 Chaufa con pollo, 1 Tallarin saltado" maxlength="200"></label>
+          <form id="orderForm" class="grid2" autocomplete="off" novalidate>
+            <label class="f">Cliente<input id="oCustomer" maxlength="60" placeholder="Nombre del cliente" required></label>
+            <label class="f">Teléfono<input id="oPhone" maxlength="20" inputmode="tel" placeholder="Número de teléfono" required></label>
+            <label class="f full">Dirección<input id="oAddress" maxlength="160" placeholder="Dirección de entrega" required></label>
+            <label class="f full">Detalle del pedido<input id="oItems" maxlength="200" placeholder="Platos y cantidades" required></label>
             <div class="row-btns" style="grid-column:1/-1">
-              <button class="btn gold sm" type="submit">
+              <button class="btn gold sm" type="submit" id="btnCreateOrder">
                 <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-                Crear pedido de prueba
-              </button>
-              <button class="btn ghost sm" id="btnClean" type="button">
-                <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
-                Limpiar pruebas
+                Crear pedido
               </button>
             </div>
+            <p class="order-form-msg" id="orderFormMsg" hidden style="grid-column:1/-1"></p>
           </form>
         </section>
 
