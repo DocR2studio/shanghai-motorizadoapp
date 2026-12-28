@@ -86,10 +86,15 @@ label.f{color:#c9dccf;letter-spacing:.3px}
 .cli-meta{font-size:11.5px;color:#a9c4b6}
 .cli-expired{color:#fca5a5}
 
-/* 4 pestanas en movil */
+/* Pestanas del supervisor: en pantallas angostas pasan a una cuadricula de 3 + 2, sin encimarse. */
 .sup-tabs{overflow-x:auto;scrollbar-width:none}
 .sup-tab{flex:1 1 0;min-width:0;padding:9px 6px;white-space:nowrap}
-@media(max-width:420px){.sup-tab{font-size:12.5px;gap:4px}.sup-tabs{gap:6px;padding:9px 10px}}
+@media(max-width:720px){
+  .sup-tabs{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));overflow:visible;gap:6px;padding:9px 10px}
+  .sup-tab{grid-column:span 2;min-width:0;width:auto;padding:9px 6px;font-size:12.5px;gap:5px;white-space:nowrap;overflow:hidden}
+  .sup-tab[data-tab="notificaciones"],.sup-tab[data-tab="map"]{grid-column:span 3}
+  .sup-tab .cnt{flex:none}
+}
 
 /* Seccion Notificaciones Push (Supervisor) */
 .push-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}

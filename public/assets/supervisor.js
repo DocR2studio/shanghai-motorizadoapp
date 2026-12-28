@@ -626,11 +626,7 @@
       $('#btnPushConfirmSend').disabled = true;
       showPushFeedback('', false);
       try {
-        const d = await MA.api('/api/supervisor/push/broadcast', {
-          method: 'POST',
-          headers: supHeaders(),
-          body: { title, body, audience },
-        });
+        const d = await MA.postJson('/api/supervisor/push/broadcast', { title, body, audience }, supHeaders());
         $('#pushTitle').value = '';
         $('#pushBody').value = '';
         if ($('#pushTitleLen')) $('#pushTitleLen').textContent = '0/80';
