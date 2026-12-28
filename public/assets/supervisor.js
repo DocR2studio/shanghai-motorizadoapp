@@ -34,6 +34,7 @@
     applyTabLayout();
     connect();
     loadClientes();
+    loadPushStatus();
   }
 
   // ---------- Login / Logout ----------
@@ -53,6 +54,8 @@
   });
 
   $('#btnLogout').addEventListener('click', () => {
+    // Cierre explicito: desvincula este equipo de las notificaciones de supervisor (solo dentro del APK).
+    try { if (window.ShanghaiPush && typeof window.ShanghaiPush.logout === 'function') window.ShanghaiPush.logout(); } catch (_) {}
     try { sessionStorage.removeItem(KEY); } catch (_) {}
     if (stream) { stream.close(); stream = null; }
     pin = '';
@@ -72,12 +75,14 @@
       $('#secOrders').hidden = sideTab !== 'orders';
       $('#secRiders').hidden = sideTab !== 'riders';
       $('#secClientes').hidden = sideTab !== 'clientes';
+      $('#secNotificaciones').hidden = sideTab !== 'notificaciones';
     } else {
       $('#paneMap').hidden = activeTab !== 'map';
       $('#paneSide').hidden = activeTab === 'map';
       $('#secOrders').hidden = activeTab !== 'orders';
       $('#secRiders').hidden = activeTab !== 'riders';
       $('#secClientes').hidden = activeTab !== 'clientes';
+      $('#secNotificaciones').hidden = activeTab !== 'notificaciones';
     }
     if (map && !$('#paneMap').hidden) setTimeout(() => map.invalidateSize(), 120);
   }
@@ -87,6 +92,7 @@
     if (!b) return;
     activeTab = b.dataset.tab;
     applyTabLayout();
+    if (activeTab === 'notificaciones') loadPushStatus();
   });
   window.addEventListener('resize', applyTabLayout);
 
@@ -504,6 +510,147 @@
       }
     } catch (err) { MA.toast(err.message || 'No se pudo completar la acción'); }
   });
+
+
+  // ---------- Notificaciones Push (Firebase) ----------
+  let pushState = { configured: false, counts: { all: 0, chifa: 0, motorizado: 0, supervisor: 0 }, history: [] };
+  const AUD_LABELS = { all: 'todos los dispositivos', chifa: 'clientes de Chifa Shanghai', motorizado: 'motorizados', supervisor: 'supervisor' };
+  let pushBusy = false;
+
+  function selectedAudience() {
+    const el = document.querySelector('input[name="pushAudience"]:checked');
+    return el ? el.value : 'all';
+  }
+
+  function showPushFeedback(msg, isOk) {
+    const el = $('#pushFeedback');
+    if (!el) return;
+    if (!msg) { el.textContent = ''; el.classList.remove('show', 'ok'); return; }
+    el.textContent = msg;
+    el.classList.add('show');
+    el.classList.toggle('ok', !!isOk);
+  }
+
+  function renderPush() {
+    const pill = $('#pushStatusPill');
+    const warn = $('#pushUnconfigured');
+    const btn = $('#btnPushPrepare');
+    const cnt = pushState.counts || { all: 0, chifa: 0, motorizado: 0, supervisor: 0 };
+    if (pill) {
+      pill.textContent = pushState.configured ? 'Firebase activo' : 'Sin configurar';
+      pill.classList.toggle('push-ok', !!pushState.configured);
+      pill.classList.toggle('push-off', !pushState.configured);
+    }
+    if (warn) warn.hidden = !!pushState.configured;
+    if (btn) btn.disabled = !pushState.configured || pushBusy;
+    if ($('#tabPushCnt')) $('#tabPushCnt').textContent = String(cnt.all || 0);
+    if ($('#pushCntAll')) $('#pushCntAll').textContent = String(cnt.all || 0);
+    if ($('#pushCntChifa')) $('#pushCntChifa').textContent = String(cnt.chifa || 0);
+    if ($('#pushCntMoto')) $('#pushCntMoto').textContent = String(cnt.motorizado || 0);
+    if ($('#pushCntSup')) $('#pushCntSup').textContent = String(cnt.supervisor || 0);
+
+    const hist = pushState.history || [];
+    if ($('#pushHistBadge')) $('#pushHistBadge').textContent = hist.length + (hist.length === 1 ? ' envío' : ' envíos');
+    const list = $('#pushHistory');
+    if (list) {
+      list.innerHTML = hist.length ? hist.map((h) =>
+        '<article class="push-hist-item">' +
+          '<div class="push-hist-top"><strong>' + cliEsc(h.title) + '</strong><span>' + cliEsc(hora12(h.at)) + '</span></div>' +
+          '<p>' + cliEsc(h.body) + '</p>' +
+          '<div class="push-hist-meta">Audiencia: ' + cliEsc(AUD_LABELS[h.audience] || h.audience) + ' · Enviados: ' + Number(h.sent || 0) + '/' + Number(h.targeted || 0) + '</div>' +
+        '</article>'
+      ).join('') : '<div class="empty">Todavía no se han enviado notificaciones masivas.</div>';
+    }
+  }
+
+  async function loadPushStatus() {
+    if (!pin) return;
+    try {
+      const d = await MA.api('/api/supervisor/push/status', { headers: supHeaders() });
+      pushState = {
+        configured: !!d.configured,
+        counts: d.counts || { all: 0, chifa: 0, motorizado: 0, supervisor: 0 },
+        history: d.history || [],
+      };
+      renderPush();
+    } catch (_) {}
+  }
+
+  if ($('#pushTitle')) {
+    $('#pushTitle').addEventListener('input', () => {
+      if ($('#pushTitleLen')) $('#pushTitleLen').textContent = $('#pushTitle').value.length + '/80';
+    });
+  }
+  if ($('#pushBody')) {
+    $('#pushBody').addEventListener('input', () => {
+      if ($('#pushBodyLen')) $('#pushBodyLen').textContent = $('#pushBody').value.length + '/300';
+    });
+  }
+  if ($('#btnPushRefresh')) {
+    $('#btnPushRefresh').addEventListener('click', () => { loadPushStatus(); MA.toast('Dispositivos actualizados'); });
+  }
+  if ($('#pushForm')) {
+    $('#pushForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      showPushFeedback('', false);
+      if (!pushState.configured) {
+        showPushFeedback('Push todavía no está configurado en el servidor.', false);
+        return;
+      }
+      const title = $('#pushTitle').value.trim();
+      const body = $('#pushBody').value.trim();
+      if (!title || !body) {
+        showPushFeedback('Completa el título y el mensaje.', false);
+        return;
+      }
+      const aud = selectedAudience();
+      const n = (pushState.counts && pushState.counts[aud]) || 0;
+      $('#pushConfirmText').textContent = 'Se enviará "' + title + '" a ' + n + (n === 1 ? ' dispositivo' : ' dispositivos') + ' (' + (AUD_LABELS[aud] || aud) + '). ¿Confirmas el envío?';
+      $('#pushConfirmBox').hidden = false;
+      $('#pushSubmitRow').hidden = true;
+    });
+  }
+  if ($('#btnPushCancel')) {
+    $('#btnPushCancel').addEventListener('click', () => {
+      $('#pushConfirmBox').hidden = true;
+      $('#pushSubmitRow').hidden = false;
+    });
+  }
+  if ($('#btnPushConfirmSend')) {
+    $('#btnPushConfirmSend').addEventListener('click', async () => {
+      if (pushBusy) return;
+      const title = $('#pushTitle').value.trim();
+      const body = $('#pushBody').value.trim();
+      const audience = selectedAudience();
+      pushBusy = true;
+      $('#btnPushConfirmSend').disabled = true;
+      showPushFeedback('', false);
+      try {
+        const d = await MA.api('/api/supervisor/push/broadcast', {
+          method: 'POST',
+          headers: supHeaders(),
+          body: { title, body, audience },
+        });
+        $('#pushTitle').value = '';
+        $('#pushBody').value = '';
+        if ($('#pushTitleLen')) $('#pushTitleLen').textContent = '0/80';
+        if ($('#pushBodyLen')) $('#pushBodyLen').textContent = '0/300';
+        $('#pushConfirmBox').hidden = true;
+        $('#pushSubmitRow').hidden = false;
+        showPushFeedback('Notificación enviada a ' + d.sent + ' de ' + d.targeted + ' dispositivos.', true);
+        MA.toast('Notificación enviada');
+        await loadPushStatus();
+      } catch (err) {
+        $('#pushConfirmBox').hidden = true;
+        $('#pushSubmitRow').hidden = false;
+        showPushFeedback(err.message || 'No se pudo enviar la notificación.', false);
+      } finally {
+        pushBusy = false;
+        $('#btnPushConfirmSend').disabled = false;
+        renderPush();
+      }
+    });
+  }
 
   // ---------- Arranque ----------
   async function boot() {

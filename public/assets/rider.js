@@ -148,6 +148,8 @@
 
   $('#btnLogout').addEventListener('click', async () => {
     const tok = session && session.token;
+    // Cierre explicito: desvincula este equipo de las notificaciones de motorizado (solo dentro del APK).
+    try { if (window.ShanghaiPush && typeof window.ShanghaiPush.logout === 'function') window.ShanghaiPush.logout(); } catch (_) {}
     stopGps(true);
     cleanupCall(true);
     if (tok) {

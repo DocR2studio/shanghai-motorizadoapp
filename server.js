@@ -747,12 +747,47 @@ function syncOrderSession(o, live) {
   return s;
 }
 
-  const customers = require('./customers').createCustomers({ env: process.env, baseDir: __dirname, sendJson, readJson, supPinOk, getSupPin });
+  let push = null;
+  const customers = require('./customers').createCustomers({
+    env: process.env,
+    baseDir: __dirname,
+    sendJson,
+    readJson,
+    supPinOk,
+    getSupPin,
+    onNewRequest: (r) => push && push.notifyNewCustomerRequest(r),
+  });
+  push = require('./push').createPush({
+    env: process.env,
+    baseDir: __dirname,
+    customersStore: customers.store,
+    verifyCustomerToken: customers.verifySessionToken,
+    // Push: solo token de sesion de motorizado (sin fallback por PIN).
+    verifyRiderToken: (token) => {
+      if (!token || typeof token !== 'string') return null;
+      const sess = riderTokens.get(token);
+      if (!sess) return null;
+      if (sess.isProfile && ridersLoaded && !riderProfiles.has(sess.riderId)) return null;
+      return sess;
+    },
+    riderProfileState: (riderId) => {
+      if (!ridersLoaded) return 'unknown';
+      return riderProfiles.has(riderId) ? 'ok' : 'deleted';
+    },
+    supPinOk,
+    getSupPin,
+    sendJson,
+    readJson,
+  });
 
 // ---------- rutas API ----------
 async function handleApi(req, res, url, pathname) {
   if (pathname.startsWith('/api/customers/') || pathname.startsWith('/api/supervisor/customers')) {
     const handled = await customers.handle(req, res, url, pathname);
+    if (handled !== false) return handled;
+  }
+  if (pathname.startsWith('/api/push/') || pathname.startsWith('/api/supervisor/push/')) {
+    const handled = await push.handle(req, res, url, pathname);
     if (handled !== false) return handled;
   }
   if (pathname === '/health' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -765,6 +800,8 @@ async function handleApi(req, res, url, pathname) {
       customerStorage: customers.storeKind(),
       riderStorage: riderStoreKind(),
       riderProfilesLoaded: ridersLoaded,
+      pushConfigured: push.isConfigured(),
+      pushStorage: push.storeKind(),
       time: new Date().toISOString(),
     });
   }
@@ -826,6 +863,7 @@ async function handleApi(req, res, url, pathname) {
     const token = extractToken(req, url, b);
     const sess = token ? riderTokens.get(token) : null;
     if (token) riderTokens.delete(token);
+    if (token && push) push.forgetRiderToken(token).catch(() => {});
     if (sess) {
       const live = riderLive.get(sess.riderId);
       if (live) { live.gpsActive = false; live.updatedAt = Date.now(); }
@@ -1043,6 +1081,7 @@ async function handleApi(req, res, url, pathname) {
     if (!existed) return sendJson(res, 404, { ok: false, error: 'Motorizado no encontrado' });
     try { await persistRiders(beforeDel); } catch (e) { riderProfiles.set(id, beforeDel.get(id)); return sendJson(res, 503, { ok: false, error: 'No se pudo eliminar el motorizado. Intenta de nuevo.' }); }
     for (const [tok, s] of riderTokens) if (s.riderId === id) riderTokens.delete(tok);
+    if (push) push.forgetRiderId(id).catch(() => {});
     riderLive.delete(id);
     broadcastFleet();
     return sendJson(res, 200, { ok: true, id, deleted: true });
@@ -1108,6 +1147,9 @@ async function handleApi(req, res, url, pathname) {
     let id = givenId;
     if (id && findOrder(id)) return sendJson(res, 409, { ok: false, error: 'Ya existe un pedido con ese codigo' });
     if (!id) id = nextOrderId(isTest);
+    const authHdr = req.headers['authorization'] || '';
+    const bearerTok = /^Bearer\s+/i.test(authHdr) ? authHdr.replace(/^Bearer\s+/i, '').trim() : '';
+    const verifiedCustomer = bearerTok ? await customers.verifySessionToken(bearerTok) : null;
     const items = cleanItems(b.items);
     const total = num(b.total);
     const now = Date.now();
@@ -1115,6 +1157,7 @@ async function handleApi(req, res, url, pathname) {
       id,
       items,
       total: total !== null && total >= 0 ? +total.toFixed(2) : null,
+      customerId: verifiedCustomer ? verifiedCustomer.id : '',
       customerName: cleanText(b.customerName, 60),
       address: cleanText(b.address, 160),
       notes: cleanText(b.notes, 200),
@@ -1149,6 +1192,7 @@ async function handleApi(req, res, url, pathname) {
       const view = publicLiveView(id);
       for (const clientRes of subscribers.get(id)) sseSend(clientRes, 'update', view);
     }
+    push.notifyNewOrder(o).catch(() => {});
     return sendJson(res, 201, { ok: true, id, order: orderView(o), serverTime: now });
   }
 
@@ -1236,6 +1280,7 @@ async function handleApi(req, res, url, pathname) {
     scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
+    push.notifyOrderStatus(o).catch(() => {});
     return sendJson(res, 200, { ok: true, order: orderView(o) });
   }
 
@@ -1301,6 +1346,7 @@ async function handleApi(req, res, url, pathname) {
     scheduleSaveOrders();
     broadcastOrders();
     broadcastFleet();
+    push.notifyOrderStatus(o).catch(() => {});
     return sendJson(res, 200, { ok: true, order: orderView(o) });
   }
 
@@ -1353,6 +1399,7 @@ async function handleApi(req, res, url, pathname) {
     }
     broadcastOrders();
     broadcastFleet();
+    push.notifyOrderMessage(o, msg).catch(() => {});
     return sendJson(res, 201, { ok: true, orderId: o.id, message: msg, messages: o.messages, serverTime: now });
   }
 
@@ -1428,6 +1475,7 @@ async function handleApi(req, res, url, pathname) {
     if (c.signals.length > MAX_CALL_SIGNALS) {
       c.signals = c.signals.slice(-MAX_CALL_SIGNALS);
     }
+    if (action === 'offer' && c.state === 'ringing') push.notifyOrderCall(o, c).catch(() => {});
     broadcastCallSignal(o.id, {
       ok: true,
       orderId: o.id,
@@ -1480,9 +1528,9 @@ server.headersTimeout = 70000;
 
 loadSessions();
 loadOrders();
-loadRiders().finally(() => server.listen(PORT, HOST, () => {
+Promise.allSettled([loadRiders(), push.load()]).finally(() => server.listen(PORT, HOST, () => {
   console.log('[motorizadoapp] escuchando en http://' + HOST + ':' + PORT + '  (panel: /  supervisor: /supervisor  mapa: /mapa?id=SH-101)');
 }));
-function shutdown() { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); }
+function shutdown() { try { if (push) push.flush(); } catch (_) {} server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 1500).unref(); }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

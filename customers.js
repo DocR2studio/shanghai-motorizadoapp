@@ -217,7 +217,7 @@ function fmtUserNo(n) { return 'Usuario ' + padNo(n); }
 function cleanName(v) { return typeof v === 'string' ? v.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) : ''; }
 function cleanPhone(v) { const s = String(v || '').replace(/\D/g, ''); return /^9\d{8}$/.test(s) ? s : ''; }
 
-function createCustomers({ env, baseDir, sendJson, readJson, supPinOk, getSupPin }) {
+function createCustomers({ env, baseDir, sendJson, readJson, supPinOk, getSupPin, onNewRequest }) {
   const store = createStore(env || process.env, baseDir);
   const WA_NUMBER = String((env || process.env).VERIFY_WHATSAPP_NUMBER || '').replace(/\D/g, '');
   let data = emptyData();
@@ -315,6 +315,9 @@ function createCustomers({ env, baseDir, sendJson, readJson, supPinOk, getSupPin
         d.requests[id] = r;
         return { request: publicRequest(r), secret };
       });
+      if (typeof onNewRequest === 'function' && out && out.request) {
+        Promise.resolve().then(() => onNewRequest(out.request)).catch(() => {});
+      }
       return sendJson(res, 200, { ok: true, ...out });
     }
 
@@ -414,7 +417,21 @@ function createCustomers({ env, baseDir, sendJson, readJson, supPinOk, getSupPin
     return false;
   }
 
-  return { handle, load, storeKind: () => store.kind, store };
+  async function verifySessionToken(token) {
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return null;
+    try {
+      return await read((d) => {
+        const s = d.sessions[sha(token)];
+        if (!s) return null;
+        const c = Object.values(d.customers).find((x) => x.id === s.customerId);
+        return c ? customerView(c) : null;
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  return { handle, load, storeKind: () => store.kind, store, verifySessionToken };
 }
 
 // ---------- perfiles de motorizados ----------
