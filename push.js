@@ -721,7 +721,8 @@ function createPush({
       return sendJson(res, 200, { ok: true });
     }
 
-    // Avisos del supervisor para las paginas web (solo lectura, publico, sin datos internos).
+    // Avisos del supervisor para las paginas web (solo lectura).
+    // Los avisos exclusivos de Motorizado requieren una sesion valida.
     // Las paginas de Chifa (?audience=chifa) y de Motorizado (?audience=motorizado) consultan aqui
     // para mostrar el banner dentro de la web. Dentro de los APK no se usa (ahi llega por FCM).
     if (pathname === '/api/push/announcements' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -730,6 +731,13 @@ function createPush({
         return sendJson(res, 400, { ok: false, error: 'Audiencia inválida' });
       }
       await ensureLoaded();
+      let riderAuthorized = false;
+      if (audience === 'motorizado') {
+        // Los avisos internos solo se entregan a motorizados con sesion valida.
+        const authHeader = String(req.headers['authorization'] || '');
+        const riderToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, '').trim() : '';
+        riderAuthorized = !!(riderToken && typeof verifyRiderToken === 'function' && verifyRiderToken(riderToken));
+      }
       const now = Date.now();
       const list = [];
       for (const h of Array.isArray(data.history) ? data.history : []) {
@@ -739,6 +747,7 @@ function createPush({
         if (now - at > ANNOUNCEMENT_WINDOW_MS || at - now > 60 * 1000) continue;
         const aud = typeof h.audience === 'string' ? h.audience : 'all';
         if (aud !== 'all' && aud !== audience) continue;
+        if (aud === 'motorizado' && !riderAuthorized) continue;
         list.push({
           id: typeof h.id === 'string' && h.id ? h.id : String(at),
           at,

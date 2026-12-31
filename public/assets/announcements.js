@@ -322,23 +322,66 @@
       if (a.audience && a.audience !== 'all' && a.audience !== audience) return;
       if (seen[id] || queued[id] || (current && current.item.id === id)) return;
       queued[id] = true;
-      queue.push({ id: id, at: at, title: String(a.title || ''), body: String(a.body || '') });
+      queue.push({ id: id, at: at, audience: a.audience || 'all', title: String(a.title || ''), body: String(a.body || '') });
     });
     while (queue.length > 5) { var drop = queue.shift(); delete queued[drop.id]; }
     showNext();
   }
 
+  function riderToken() {
+    if (audience !== 'motorizado') return '';
+    try {
+      var saved = JSON.parse(localStorage.getItem('motorizadoapp:rider:session:v4') || 'null');
+      return saved && typeof saved.token === 'string' ? saved.token : '';
+    } catch (e) { return ''; }
+  }
+
+  var knownRiderToken = riderToken();
+
+  function clearPrivateNotices() {
+    var keep = queue.filter(function (item) { return item.audience === 'all'; });
+    queue = keep;
+    queued = {};
+    queue.forEach(function (item) { queued[item.id] = true; });
+    if (current && current.item.audience !== 'all') {
+      stopTimer(current);
+      try { if (current.card.parentNode) current.card.parentNode.removeChild(current.card); } catch (e) {}
+      current = null;
+    }
+  }
+
+  function syncRiderSession() {
+    if (audience !== 'motorizado') return false;
+    var token = riderToken();
+    if (token === knownRiderToken) return false;
+    knownRiderToken = token;
+    clearPrivateNotices();
+    return true;
+  }
+
   function poll() {
+    syncRiderSession();
     if (fetching || document.visibilityState === 'hidden') return;
     if (inApk()) { stopPolling(); return; }
     fetching = true;
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = ctrl ? setTimeout(function () { ctrl.abort(); }, 20000) : null;
-    fetch(API, { method: 'GET', cache: 'no-store', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined })
+    var headers = {};
+    var usedToken = riderToken();
+    if (usedToken) headers.Authorization = 'Bearer ' + usedToken;
+    fetch(API, { method: 'GET', cache: 'no-store', credentials: 'omit', headers: headers, signal: ctrl ? ctrl.signal : undefined })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) { if (j && j.ok) accept(j.announcements); })
+      .then(function (j) {
+        syncRiderSession();
+        if (audience === 'motorizado' && usedToken !== riderToken()) return;
+        if (j && j.ok) accept(j.announcements);
+      })
       .catch(function () {})
-      .then(function () { fetching = false; if (to) clearTimeout(to); });
+      .then(function () {
+        fetching = false;
+        if (to) clearTimeout(to);
+        if (audience === 'motorizado' && usedToken !== riderToken()) poll();
+      });
   }
 
   function startPolling() {
@@ -361,6 +404,16 @@
     if (inApk()) return;
     if (document.visibilityState !== 'hidden') startPolling();
   }
+  if (audience === 'motorizado') {
+    var refreshRiderSession = function () {
+      if (syncRiderSession()) poll();
+    };
+    window.addEventListener('shanghai:rider-session', refreshRiderSession);
+    window.addEventListener('storage', function (e) {
+      if (!e.key || e.key === 'motorizadoapp:rider:session:v4') refreshRiderSession();
+    });
+  }
+
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
   else boot();
 })();

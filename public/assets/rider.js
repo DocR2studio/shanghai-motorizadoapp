@@ -68,11 +68,13 @@
   function saveSession(s) {
     session = s;
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch (_) {}
+    try { window.dispatchEvent(new Event('shanghai:rider-session')); } catch (_) {}
   }
 
   function clearSession() {
     session = null;
     try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    try { window.dispatchEvent(new Event('shanghai:rider-session')); } catch (_) {}
   }
 
   function showLogin(msg) {
